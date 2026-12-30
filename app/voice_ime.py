@@ -47,7 +47,7 @@ HOTWORDS_HEADER = ("# 热词替换：每行一条，格式：原文 -> 替换为
                    "# \\n 表示换行、\\0 表示删除（替换为空）；修改后下次识别自动生效\n")
 ICON_NAME = "icon.ico"
 FLOAT_ICON_NAME = "float.ico"
-APP_RELEASE = "2.4.1"
+APP_RELEASE = "2.4.2"
 PROJECT_URL = "https://github.com/yc-2018/DoubaoVoiceIME"
 DEFAULT_HOTKEY = "RALT"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -2126,13 +2126,30 @@ class Hotkey:
             return tok in MOD_GROUPS[combo_tok]
         return combo_tok == tok
 
+    def _extra_mods_down(self, combo):
+        """组合里没有的修饰键只要按着就视为不匹配（精确匹配，防 Ctrl+Shift+Space 误触 Ctrl+Space）。
+        用物理键状态确认，避免钩子漏掉抬起导致修饰键卡死、热键假死。"""
+        covered = set()
+        for t in combo:
+            if t in MOD_GROUPS:
+                covered.update(MOD_GROUPS[t])
+            elif t in _MOD_TOKENS:
+                covered.add(t)
+        for t, (vk, _ext) in _SIDE_MOD_VK.items():
+            if t not in covered and _async_down(vk):
+                return True
+        return False
+
     def _satisfied(self):
-        return all(self._token_down(t) for t in self.combo)
+        return (all(self._token_down(t) for t in self.combo)
+                and not self._extra_mods_down(self.combo))
 
     def _base_tokens(self):
         return [t for t in self.combo if t not in _MOD_TOKENS]
 
     def _swallow_down(self, tok):
+        if self._extra_mods_down(self.combo):
+            return False
         if self.single_mod:
             return self._token_matches(self.combo[0], tok)
         base = self._base_tokens()
@@ -2142,11 +2159,12 @@ class Hotkey:
         return False
 
     def _smart_satisfied(self):
-        return bool(self.smart_combo) and all(
-            self._token_down(t) for t in self.smart_combo)
+        return (bool(self.smart_combo)
+                and all(self._token_down(t) for t in self.smart_combo)
+                and not self._extra_mods_down(self.smart_combo))
 
     def _swallow_smart_down(self, tok):
-        if not self.smart_combo:
+        if not self.smart_combo or self._extra_mods_down(self.smart_combo):
             return False
         if len(self.smart_combo) == 1 and self.smart_combo[0] in _MOD_TOKENS:
             return self._token_matches(self.smart_combo[0], tok)
