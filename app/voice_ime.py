@@ -47,7 +47,7 @@ HOTWORDS_HEADER = ("# 热词替换：每行一条，格式：原文 -> 替换为
                    "# \\n 表示换行、\\0 表示删除（替换为空）；修改后下次识别自动生效\n")
 ICON_NAME = "icon.ico"
 FLOAT_ICON_NAME = "float.ico"
-APP_RELEASE = "2.3.1"
+APP_RELEASE = "2.4.0"
 PROJECT_URL = "https://github.com/yc-2018/DoubaoVoiceIME"
 DEFAULT_HOTKEY = "RALT"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -713,7 +713,7 @@ class AsrSession:
         self.release_evt.set()
 
     def commit(self):
-        # 回车：结束录音；已有结果时不再等最终回调，直接用当前文字
+        # 立即输入键：结束录音；已有结果时不再等最终回调，直接用当前文字
         self.release_evt.set()
         if self.text.strip():
             self.commit_evt.set()
@@ -1943,6 +1943,24 @@ def hotkey_display(tokens):
     return "+".join(names.get(t, t) for t in tokens)
 
 
+COMMIT_KEY_DEFAULT = "SPACE"
+_COMMIT_KEY_NAMES = {"SPACE": "空格", "ENTER": "回车", "TAB": "Tab"}
+
+
+def commit_key_valid(tok):
+    if not isinstance(tok, str) or not tok:
+        return False
+    if tok in _COMMIT_KEY_NAMES:
+        return True
+    if len(tok) == 1 and ("A" <= tok <= "Z" or "0" <= tok <= "9"):
+        return True
+    return _is_fkey(tok)
+
+
+def commit_key_name(tok):
+    return _COMMIT_KEY_NAMES.get(tok, tok)
+
+
 def parse_smart_hotkey(spec):
     tokens = _split_hotkey(spec)
     if not tokens or "ESC" in tokens:
@@ -2177,7 +2195,8 @@ class Hotkey:
                 self.active = False
                 self.swallowed.add(tok)
                 return True
-            if tok == "ENTER" and not injected and self.app.on_commit():
+            if (tok == self.app.commit_key and not injected
+                    and self.app.on_commit()):
                 self.active = False
                 self.swallowed.add(tok)
                 return True
@@ -2280,6 +2299,8 @@ class Hotkey:
         return user32.CallNextHookEx(self.mouse_hook, nCode, wParam, lParam)
 
     def _capture(self, tok, is_down):
+        if self.app.capture_target == "commit":
+            return self._capture_commit(tok, is_down)
         if is_down:
             if tok == "ESC":
                 self.app.capture_cancel()
@@ -2312,6 +2333,35 @@ class Hotkey:
                 else:
                     self.app.capture_done(tok)
             return True
+        return was_swallowed
+
+    def _capture_commit(self, tok, is_down):
+        if is_down:
+            if tok == "ESC":
+                self.app.capture_cancel()
+                self.swallowed.add(tok)
+                return True
+            if tok in _MOD_TOKENS:
+                self.cap_mods.add(tok)
+                self.swallowed.add(tok)
+                return True
+            if tok in _STANDALONE_TOKENS:
+                self.app.capture_invalid_commit()
+                self.swallowed.add(tok)
+                return True
+            had_mods = bool(self.cap_mods)
+            self.cap_mods.clear()
+            self.cap_seen_mods.clear()
+            if had_mods:
+                self.app.capture_invalid_commit()
+            else:
+                self.app.capture_done(tok)
+            self.swallowed.add(tok)
+            return True
+        was_swallowed = tok in self.swallowed
+        self.swallowed.discard(tok)
+        if tok in _MOD_TOKENS:
+            self.cap_mods.discard(tok)
         return was_swallowed
 
 
@@ -3286,7 +3336,7 @@ COLOR_BTNFACE = 15
 COLOR_BTNFACE_BRUSH = COLOR_BTNFACE + 1
 
 SETTINGS_WIDTH = 880
-SETTINGS_HEIGHT = 570 if SMART_AVAILABLE else 534
+SETTINGS_HEIGHT = 640
 WM_DPICHANGED = 0x02E0
 MONITOR_DEFAULTTONEAREST = 2
 SWP_NOZORDER = 0x0004
@@ -3378,6 +3428,10 @@ class Settings:
     ID_DONE_TIP = 2133
     ID_SHORT_PUNCT = 2134
     ID_MEDIA_MUTE = 2135
+    ID_COMMIT_KEY = 2136
+    ID_COMMIT_KEY_LABEL = 2137
+    ID_CLIPBOARD_BACKUP = 2138
+    ID_COMMIT_KEY_HINT = 2139
     ID_HOTWORD_SECTION = 2218
     ID_HOTWORD_LINE = 2219
     ID_HOTWORD_SRC = 2220
@@ -3703,40 +3757,46 @@ class Settings:
                  LX + 210, 106, LW - 210, 18, self.ID_MIN_HOLD_HINT, small=True)
         self._mk("BUTTON", "免按模式（再按热键或任意键结束）", BS_AUTORADIOBUTTON | WS_TABSTOP,
                  LX, 136, 340, 22, self.ID_MODE_FREE)
+        self._mk("STATIC", "", 0, LX, 166, 240, 20, self.ID_COMMIT_KEY_LABEL)
+        self._mk("BUTTON", "更改…", WS_TABSTOP, LX + LW - 100, 162, 86, 26, self.ID_COMMIT_KEY)
+        self._mk("STATIC", "聆听或识别中按下该键，立即输入当前结果", 0,
+                 LX, 190, LW, 18, self.ID_COMMIT_KEY_HINT, small=True)
 
-        self._section("快捷键", 170, 2202, 2212, LX, LW)
-        self._mk("STATIC", "", 0, LX, 204, 220, 20, self.ID_HOTKEY_LABEL)
-        self._mk("BUTTON", "更改…", WS_TABSTOP, LX + LW - 100, 200, 86, 26, self.ID_HOTKEY)
+        self._section("快捷键", 220, 2202, 2212, LX, LW)
+        self._mk("STATIC", "", 0, LX, 254, 220, 20, self.ID_HOTKEY_LABEL)
+        self._mk("BUTTON", "更改…", WS_TABSTOP, LX + LW - 100, 250, 86, 26, self.ID_HOTKEY)
         self._mk("STATIC", "可用 Ctrl/Alt/Shift 单键或组合、F1–F12、鼠标中键/侧键", 0,
-                 LX, 228, LW, 18, self.ID_HOTKEY_HINT, small=True)
+                 LX, 282, LW, 18, self.ID_HOTKEY_HINT, small=True)
         self._mk("STATIC", "鼠标侧键被厂商驱动改成键盘宏时，会按键盘键识别", 0,
-                 LX, 248, LW, 18, self.ID_HOTKEY_HINT2, small=True)
+                 LX, 302, LW, 18, self.ID_HOTKEY_HINT2, small=True)
 
-        self._section("热词替换", 286, self.ID_HOTWORD_SECTION,
+        self._section("热词替换", 340, self.ID_HOTWORD_SECTION,
                       self.ID_HOTWORD_LINE, LX, LW)
         self._mk("EDIT", "", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP,
-                 LX, 318, 142, 24, self.ID_HOTWORD_SRC)
-        self._mk("STATIC", "→", 0, LX + 150, 321, 16, 20, self.ID_HOTWORD_ARROW)
+                 LX, 368, 142, 24, self.ID_HOTWORD_SRC)
+        self._mk("STATIC", "→", 0, LX + 150, 371, 16, 20, self.ID_HOTWORD_ARROW)
         self._mk("EDIT", "", ES_AUTOHSCROLL | WS_BORDER | WS_TABSTOP,
-                 LX + 170, 318, 138, 24, self.ID_HOTWORD_DST)
+                 LX + 170, 368, 138, 24, self.ID_HOTWORD_DST)
         self._mk("BUTTON", "添加", WS_TABSTOP,
-                 LX + 314, 316, 70, 28, self.ID_HOTWORD_ADD)
+                 LX + 314, 366, 70, 28, self.ID_HOTWORD_ADD)
         self._mk("BUTTON", "打开配置文件", WS_TABSTOP,
-                 LX, 352, 120, 26, self.ID_HOTWORD_OPEN)
-        self._mk("STATIC", "", 0, LX + 128, 356, LW - 128, 18,
+                 LX, 402, 120, 26, self.ID_HOTWORD_OPEN)
+        self._mk("STATIC", "", 0, LX + 128, 406, LW - 128, 18,
                  self.ID_HOTWORD_HINT, small=True)
         self._mk("STATIC", "替换为支持 \\s 空格、\\t 制表符、\\n 换行、\\0 删除；原文匹配时忽略夹杂的标点", 0,
-                 LX, 382, LW, 18, self.ID_HOTWORD_ESC_HINT, small=True)
+                 LX, 430, LW, 18, self.ID_HOTWORD_ESC_HINT, small=True)
 
-        self._section("其他选项", 408, self.ID_TIPS_SECTION, self.ID_TIPS_LINE, LX, LW)
+        self._section("其他选项", 456, self.ID_TIPS_SECTION, self.ID_TIPS_LINE, LX, LW)
         self._mk("BUTTON", "显示识别浮窗", BS_AUTOCHECKBOX | WS_TABSTOP,
-                 LX, 436, 190, 22, self.ID_OVERLAY)
+                 LX, 482, 190, 22, self.ID_OVERLAY)
         self._mk("BUTTON", "显示输入完成提示", BS_AUTOCHECKBOX | WS_TABSTOP,
-                 LX + 196, 436, 204, 22, self.ID_DONE_TIP)
+                 LX + 196, 482, 204, 22, self.ID_DONE_TIP)
         self._mk("BUTTON", "录音时静音其他程序的声音", BS_AUTOCHECKBOX | WS_TABSTOP,
-                 LX, 462, 240, 22, self.ID_MEDIA_MUTE)
+                 LX, 508, 240, 22, self.ID_MEDIA_MUTE)
+        self._mk("BUTTON", "输入失败时自动复制到剪贴板", BS_AUTOCHECKBOX | WS_TABSTOP,
+                 LX, 534, 268, 22, self.ID_CLIPBOARD_BACKUP)
         self._mk("STATIC", "关闭浮窗后仅在出错时提示；静音在录音结束后自动恢复", 0,
-                 LX, 488, LW, 18, self.ID_TIPS_HINT, small=True)
+                 LX, 558, LW, 18, self.ID_TIPS_HINT, small=True)
 
         self._section("麦克风", 12, 2203, 2213, RX, RW)
         self._mk("STATIC", "输入设备", 0, RX, 46, 64, 20, 2204)
@@ -3777,9 +3837,7 @@ class Settings:
                      RX, 440, RW, 18, self.ID_SMART_HINT, small=True)
             self._mk("STATIC", "文字会发送至豆包服务处理", 0,
                      RX, 458, RW, 18, self.ID_SMART_HINT2, small=True)
-            bottom = 538
-        else:
-            bottom = 486
+        bottom = 608
         self._mk("BUTTON", "显示悬浮按钮（单击说话，可拖动，右键隐藏）",
                  BS_AUTOCHECKBOX | WS_TABSTOP, LX, bottom - 32, 440, 22, self.ID_FLOAT)
         self._mk("BUTTON", "开机自启", BS_AUTOCHECKBOX | WS_TABSTOP,
@@ -3823,6 +3881,9 @@ class Settings:
         self._check(self.ID_FLOAT, app.float_visible)
         self._check(self.ID_OVERLAY, app.show_overlay)
         self._check(self.ID_DONE_TIP, app.show_done_tip)
+        self._check(self.ID_CLIPBOARD_BACKUP, app.clipboard_backup)
+        user32.SetWindowTextW(self._hwnds[self.ID_COMMIT_KEY_LABEL],
+                              f"立即输入键：{app.commit_key_display()}")
         user32.EnableWindow(self._hwnds[self.ID_MEDIA_MUTE],
                             media_mute is not None)
         if media_mute is not None:
@@ -3872,6 +3933,8 @@ class Settings:
             user32.ShowWindow(self.hwnd, SW_HIDE)
         elif cid == self.ID_HOTKEY and code == BN_CLICKED:
             app.start_capture()
+        elif cid == self.ID_COMMIT_KEY and code == BN_CLICKED:
+            app.start_capture("commit")
         elif cid == self.ID_SMART_HOTKEY and code == BN_CLICKED:
             app.start_capture("smart")
         elif cid == self.ID_SMART_HOTKEY_CLEAR and code == BN_CLICKED:
@@ -3903,6 +3966,8 @@ class Settings:
             app.set_show_done_tip(self._checked(self.ID_DONE_TIP))
         elif cid == self.ID_MEDIA_MUTE and code == BN_CLICKED:
             app.set_media_mute(self._checked(self.ID_MEDIA_MUTE))
+        elif cid == self.ID_CLIPBOARD_BACKUP and code == BN_CLICKED:
+            app.set_clipboard_backup(self._checked(self.ID_CLIPBOARD_BACKUP))
         elif cid == self.ID_UPDATE and code == BN_CLICKED:
             self._open_project("releases/latest")
         elif cid == self.ID_FEEDBACK and code == BN_CLICKED:
@@ -4768,6 +4833,7 @@ class App:
         self.short_punct = sp if sp in SHORT_PUNCT_VALUES else 0
         self.show_overlay = cfg.get("show_overlay") is not False
         self.show_done_tip = cfg.get("done_tip") is not False
+        self.clipboard_backup = cfg.get("clipboard_backup") is not False
         self.media_mute = media_mute is not None and cfg.get("media_mute") is True
         self.zh_space = cfg.get("zh_space") is not False
         sel = cfg.get("mic_device")
@@ -4800,6 +4866,11 @@ class App:
             smart_spec = "+".join(smart_combo)
         self.smart_hotkey = smart_spec
         self.hotkey = Hotkey(self, spec, smart_spec)
+        ck = cfg.get("commit_key")
+        used = set(self.hotkey.combo) | set(self.hotkey.smart_combo)
+        if not commit_key_valid(ck) or ck in used:
+            ck = next((k for k in ("SPACE", "ENTER", "TAB") if k not in used), "SPACE")
+        self.commit_key = ck
         self.mic_mode = "press" if cfg.get("mic_mode") == "press" else "always"
         self.smart_text = SMART_AVAILABLE and cfg.get("smart_text") is True
         self.input_lock = threading.Lock()
@@ -4935,6 +5006,32 @@ class App:
         if self.settings is not None:
             self.settings.refresh()
 
+    def set_clipboard_backup(self, on):
+        self.clipboard_backup = bool(on)
+        self._save_option(clipboard_backup=self.clipboard_backup)
+        log(f"clipboard backup={self.clipboard_backup}")
+        if self.settings is not None:
+            self.settings.refresh()
+
+    def commit_key_display(self):
+        return commit_key_name(self.commit_key)
+
+    def commit_key_conflict(self, tok):
+        for combo in (self.hotkey.combo, self.hotkey.smart_combo):
+            if combo and tok in combo:
+                return True
+        return False
+
+    def set_commit_key(self, tok):
+        if not commit_key_valid(tok) or self.commit_key_conflict(tok):
+            return False
+        self.commit_key = tok
+        self._save_option(commit_key=tok)
+        log(f"commit key={tok}")
+        if self.settings is not None:
+            self.settings.refresh()
+        return True
+
     def set_zh_space(self, enabled):
         self.zh_space = bool(enabled)
         self.engine.set_extra(self._engine_extra())
@@ -4969,7 +5066,7 @@ class App:
     def set_smart_hotkey(self, spec):
         combo = parse_smart_hotkey(spec)
         if combo and (hotkeys_conflict(combo, self.hotkey.combo)
-                      or is_undo_combo(combo)):
+                      or is_undo_combo(combo) or self.commit_key in combo):
             return False
         normalized = "+".join(combo)
         self.smart_hotkey = normalized
@@ -5142,7 +5239,9 @@ class App:
         self.capture_target = target
         self.capturing = True
         self.hotkey.begin_capture()
-        if target == "smart":
+        if target == "commit":
+            self.set_ui("capture", "按下用作立即输入的按键（如空格、回车、字母或 F1–F12）…  Esc 取消")
+        elif target == "smart":
             self.set_ui("capture", "按下整理文字的快捷键或鼠标键…  Esc 取消")
         else:
             self.set_ui("capture", "按下新的快捷键或鼠标键…  Esc 取消")
@@ -5168,8 +5267,28 @@ class App:
         self.set_ui("capture", "请包含 Ctrl/Alt/Shift、使用 F1–F12，或直接按鼠标中键/侧键。Esc 取消")
         self._arm_capture_timeout()
 
+    def capture_invalid_commit(self):
+        if not self.capturing:
+            return
+        self.set_ui("capture", "请直接按单个按键（空格、回车、字母、数字或 F1–F12）。Esc 取消")
+        self._arm_capture_timeout()
+
     def capture_done(self, spec):
         if not self.capturing:
+            return
+        if self.capture_target == "commit":
+            if not commit_key_valid(spec):
+                self.capture_invalid_commit()
+                return
+            if self.commit_key_conflict(spec):
+                self.set_ui("capture", "该键与语音/整理快捷键冲突，请换一个。Esc 取消")
+                self._arm_capture_timeout()
+                return
+            self.capturing = False
+            self.capture_target = "voice"
+            self.set_commit_key(spec)
+            self.set_ui("done", f"已设置立即输入键：{commit_key_name(spec)}",
+                        auto_hide=2000)
             return
         if self.capture_target == "smart":
             combo = parse_smart_hotkey(spec)
@@ -5178,6 +5297,10 @@ class App:
                 return
             if is_undo_combo(combo):
                 self.set_ui("capture", "Ctrl+Z 用于撤销，请换一个。Esc 取消")
+                self._arm_capture_timeout()
+                return
+            if self.commit_key in combo:
+                self.set_ui("capture", "与立即输入键冲突，请换一个。Esc 取消")
                 self._arm_capture_timeout()
                 return
             if hotkeys_conflict(combo, self.hotkey.combo):
@@ -5198,6 +5321,10 @@ class App:
                         auto_hide=2000)
             return
         combo = parse_hotkey(spec)
+        if self.commit_key in combo:
+            self.set_ui("capture", "与立即输入键冲突，请换一个。Esc 取消")
+            self._arm_capture_timeout()
+            return
         if hotkeys_conflict(combo, self.hotkey.smart_combo):
             self.set_ui("capture", "与整理快捷键冲突，请换一个。Esc 取消")
             self._arm_capture_timeout()
@@ -5360,7 +5487,7 @@ class App:
             if sess.cancelled:
                 return
             self.set_ui("rec", f"● 聆听中…  {self.hotkey.release_hint()}"
-                        f" · Enter 立即输入", live="")
+                        f" · {self.commit_key_display()} 立即输入", live="")
             if not self.args.wav:
                 if self.mic_mode == "press" or self.mic.stream is None:
                     try:
@@ -5396,7 +5523,7 @@ class App:
             if commit_evt is not None and commit_evt.is_set():
                 self.set_ui("wait", "已确认，正在输入…")
             else:
-                self.set_ui("wait", "识别中…  Enter 立即输入 · Esc 取消")
+                self.set_ui("wait", f"识别中…  {self.commit_key_display()} 立即输入 · Esc 取消")
             sess.finish()
             self.accept_live = False
             if sess.cancelled:
@@ -5481,6 +5608,12 @@ class App:
         self.set_ui("done", "已自动更换设备号，请重试；仍失败可切换引擎",
                     auto_hide=3500, toast=True)
 
+    def _backup_clipboard(self, text):
+        if not self.clipboard_backup:
+            return False
+        _set_clipboard(text)
+        return True
+
     def inject_and_report(self, text):
         with self.input_lock:
             self.undo_rec = None
@@ -5488,9 +5621,10 @@ class App:
         log(f"inject target fg={snap['fg']:#x} focus={snap['focus']:#x} "
             f"caret={snap['caret']} text={'yes' if snap['text'] is not None else 'no'}")
         if not snap["fg"]:
-            _set_clipboard(text)
+            copied = self._backup_clipboard(text)
             log("inject fail: no foreground window")
-            self.set_ui("fail", "未找到输入窗口，已复制到剪贴板", auto_hide=3200)
+            self.set_ui("fail", "未找到输入窗口，已复制到剪贴板" if copied
+                        else "未找到输入窗口", auto_hide=3200)
             return
         uia_before = None
         if _weixin_like(snap["focus"]):
@@ -5547,15 +5681,19 @@ class App:
             else:
                 self.start_smart(text, snap["fg"], snap["focus"])
         elif res == "fail" or not sent_ok:
+            copied = False
             if self.args.inject != "paste":
-                _set_clipboard(text)
-            self.set_ui("fail", "未能输入，文字已复制到剪贴板", auto_hide=3200)
+                copied = self._backup_clipboard(text)
+            self.set_ui("fail", "未能输入，文字已复制到剪贴板" if copied
+                        else "未能输入", auto_hide=3200)
         else:
-            _set_clipboard(text)
+            copied = self._backup_clipboard(text)
             log(f"inject unknown cls={_class_name(snap['focus'])} -> clipboard "
+                f"backup={'yes' if copied else 'no'} "
                 f"tip={'shown' if self.show_done_tip else 'hidden'}")
             if self.show_done_tip:
-                self.set_ui("done", f"已输入，无法确认（已存剪贴板）", auto_hide=2600)
+                self.set_ui("done", "已输入，无法确认（已存剪贴板）" if copied
+                            else "已输入，无法确认", auto_hide=2600)
             else:
                 self.set_ui("none")
 
@@ -5776,7 +5914,7 @@ class App:
         sess.request_release()
 
     def on_commit(self):
-        """回车：聆听/识别中直接用当前结果输入，不再等待最终识别。"""
+        """立即输入键：聆听/识别中直接用当前结果输入，不再等待最终识别。"""
         if self.capturing or self.testing:
             return False
         with self.lock:
@@ -5965,7 +6103,8 @@ def main():
     log(f"hotkey={app.hotkey.display()} smart_hotkey={app.smart_hotkey_display()} "
         f"config={CONFIG_PATH} autostart={autostart_enabled()} "
         f"engine={app.engine_kind} voice_mode={app.voice_mode} punctuation={app.punctuation} "
-        f"paragraph={app.paragraph_mode} zh_space={app.zh_space} mic={app.mic.device}")
+        f"paragraph={app.paragraph_mode} zh_space={app.zh_space} mic={app.mic.device} "
+        f"commit_key={app.commit_key} clipboard_backup={app.clipboard_backup}")
     refresh_autostart()
     app.warmup_async()
 
