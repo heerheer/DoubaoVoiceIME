@@ -1,0 +1,39 @@
+name: 功能建议
+description: 希望增加或改进的功能
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本
+      description: 设置窗口标题栏显示的版本号（可选）
+      placeholder: 例：v2.4.0
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: 想增加/改进什么
+      placeholder: 一句话说清需求
+    validations:
+      required: true
+      min_length: 5
+
+  - type: textarea
+    id: scenario
+    attributes:
+      label: 使用场景
+      description: 在什么情况下用、现在不方便在哪、希望怎样
+      placeholder: 越具体越好
+
+  - type: textarea
+    id: workaround
+    attributes:
+      label: 现在有没有替代办法
+      placeholder: 例：目前手动改 config.json / 用别的工具
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 版本
+      placeholder: 例：Windows 11 23H2

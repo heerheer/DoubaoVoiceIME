@@ -1,0 +1,97 @@
+name: 问题反馈
+description: 使用中遇到异常、报错或行为不符合预期时填写
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽量把下面的信息填全，方便快速定位问题。
+        不知道版本号？打开设置窗口（托盘右键 → 设置…），标题栏会显示，例如 v2.4.0。
+        从软件里的「意见反馈」按钮进入会自动带上当前版本号。
+
+  - type: input
+    id: version
+    attributes:
+      label: 软件版本
+      description: 设置窗口标题栏显示的版本号
+      placeholder: 例：v2.4.0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: engine
+    attributes:
+      label: 识别引擎
+      description: 设置 → 语音输入方式 → 识别引擎
+      options:
+        - 豆包输入法（本地 DLL）
+        - 豆包（云端 API）
+        - 千问
+        - 微信输入法
+        - 百度输入法
+        - 讯飞
+        - 不确定 / 多个都试过
+    validations:
+      required: true
+
+  - type: dropdown
+    id: input_mode
+    attributes:
+      label: 输入方式
+      options:
+        - 长按说话
+        - 免按模式
+        - 悬浮按钮
+        - 不确定
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 版本
+      placeholder: 例：Windows 11 23H2 / Windows 10 22H2
+    validations:
+      required: true
+
+  - type: input
+    id: target
+    attributes:
+      label: 出问题时的目标程序
+      description: 当时光标在哪个软件里？
+      placeholder: 例：微信 4.x 聊天框、Excel 单元格、浏览器地址栏
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 问题描述
+      description: 实际发生了什么、你期望什么
+      placeholder: 描述现象和期望结果
+    validations:
+      required: true
+      min_length: 10
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开某个程序，光标放在哪里
+        2. 按住快捷键说话 / 点击悬浮按钮 …
+        3. 松开后出现什么现象
+        4. 大概多久出现一次
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 日志（强烈建议）
+      description: 托盘右键 → 打开日志文件夹 → 当天 voice_ime-YYYY-MM-DD.log，把相关片段贴到这里（也可以直接拖文件进来）
+      render: text
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 已确认使用最新版本（Releases 里的版本），且已看 README 的常见说明

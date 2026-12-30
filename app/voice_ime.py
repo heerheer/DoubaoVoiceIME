@@ -47,7 +47,7 @@ HOTWORDS_HEADER = ("# 热词替换：每行一条，格式：原文 -> 替换为
                    "# \\n 表示换行、\\0 表示删除（替换为空）；修改后下次识别自动生效\n")
 ICON_NAME = "icon.ico"
 FLOAT_ICON_NAME = "float.ico"
-APP_RELEASE = "2.4.0"
+APP_RELEASE = "2.4.1"
 PROJECT_URL = "https://github.com/yc-2018/DoubaoVoiceIME"
 DEFAULT_HOTKEY = "RALT"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -3971,7 +3971,8 @@ class Settings:
         elif cid == self.ID_UPDATE and code == BN_CLICKED:
             self._open_project("releases/latest")
         elif cid == self.ID_FEEDBACK and code == BN_CLICKED:
-            self._open_project("issues/new")
+            # 预填当前版本号：字段 id 对应 ISSUE_TEMPLATE/bug_report.yml 里的 version
+            self._open_project(f"issues/new?template=bug_report.yml&version=v{APP_RELEASE}")
         elif cid == self.ID_SMART and code == BN_CLICKED:
             if not app.set_smart_text(self._checked(self.ID_SMART)):
                 self.refresh()

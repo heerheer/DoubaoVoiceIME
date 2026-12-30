@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 下载最新版本
+    url: https://github.com/yc-2018/DoubaoVoiceIME/releases/latest
+    about: 反馈前请先确认使用的是 Releases 里的最新版本
+  - name: 使用说明（README）
+    url: https://github.com/yc-2018/DoubaoVoiceIME#readme
+    about: 常见问题、配置字段、命令行参数都在 README 里
