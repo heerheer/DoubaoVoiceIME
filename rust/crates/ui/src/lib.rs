@@ -1,4 +1,4 @@
-use cpui::{App, Options, Ui};
+use cpui::{App, Locale, Options, Ui, Waker};
 use doubao_voice_asr::create_engine;
 use doubao_voice_audio::WavPcm16;
 use doubao_voice_core::{
@@ -132,7 +132,7 @@ impl SettingsApp {
         }
     }
 
-    pub fn start_engine_benchmark(&mut self) {
+    pub fn start_engine_benchmark(&mut self, waker: Option<Waker>) {
         let path = PathBuf::from(self.wav_path.trim());
         if self.wav_path.trim().is_empty() {
             self.bench_status = "请输入 WAV 文件路径".to_string();
@@ -167,6 +167,7 @@ impl SettingsApp {
         for (idx, &kind) in AsrEngineKind::ALL.iter().enumerate() {
             let rows_ref = Arc::clone(&self.bench_rows);
             let wav_ref = Arc::clone(&wav);
+            let waker = waker.clone();
             thread::spawn(move || {
                 let start = Instant::now();
                 let outcome = (|| -> Result<String, String> {
@@ -194,6 +195,9 @@ impl SettingsApp {
                             }
                         }
                     }
+                }
+                if let Some(w) = &waker {
+                    w.wake();
                 }
             });
         }
@@ -314,7 +318,8 @@ impl SettingsApp {
                 ui.text_input(&mut self.wav_path)
                     .placeholder(r"例如: test.wav");
                 if ui.button("开始对比测试").primary().clicked() {
-                    self.start_engine_benchmark();
+                    let waker = ui.waker();
+                    self.start_engine_benchmark(Some(waker));
                 }
             });
             if !self.bench_status.is_empty() {
@@ -360,7 +365,7 @@ impl SettingsApp {
 
 impl App for SettingsApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        ui.scroll().w_fill().children(|ui| {
+        ui.scroll().fill().children(|ui| {
             ui.column().w_fill().p(20).gap(14).children(|ui| {
                 ui.heading(format!("豆包语音输入 设置 v{APP_RELEASE}"));
                 ui.text("基于 CPUI（纯 CPU 渲染，无 GPU 常驻开销）").muted();
@@ -387,13 +392,42 @@ impl App for SettingsApp {
 
 pub fn run_settings(config_path: PathBuf) -> Result<(), cpui::Error> {
     let cfg = Config::load(&config_path);
-    let options = Options::new(format!("豆包语音输入 设置 v{APP_RELEASE}"));
+    let options = Options::new(format!("豆包语音输入 设置 v{APP_RELEASE}"))
+        .size(760, 680)
+        .min_size(560, 480)
+        .centered()
+        .locale(Locale::zh_cn());
     cpui::run(options, SettingsApp::new(cfg, config_path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renders_non_blank_frames_for_all_tabs() {
+        let mut target = cpui::Offscreen::new(760.0, 680.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+        let tmp = std::env::temp_dir().join(format!(
+            "doubao_voice_ui_render_{}.json",
+            std::process::id()
+        ));
+        let mut app = SettingsApp::new(Config::default(), tmp.clone());
+
+        for tab in [UiTab::Settings, UiTab::Hotwords, UiTab::EngineTest] {
+            app.tab = tab;
+            ctx.frame(&mut target, &mut app);
+            let snap = target.snapshot();
+            let bg = snap.pixels[0];
+            let non_bg = snap.pixels.iter().filter(|&&p| p != bg).count();
+            assert!(
+                non_bg > 5_000,
+                "tab {tab:?} rendered nearly blank ({non_bg} non-bg pixels)"
+            );
+        }
+
+        let _ = std::fs::remove_file(&tmp);
+    }
 
     #[test]
     fn saves_config_roundtrip_and_updates_status() {
