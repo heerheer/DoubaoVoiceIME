@@ -1,6 +1,10 @@
+use crate::opus::{OpusApplication, OpusEncoder};
 use crate::proto::{pkcs7_pad, pkcs7_unpad, ProtoError};
+use crate::snappy::{snappy_compress, snappy_decompress};
+use crate::{AsrEngine, AsrError, AsrSession};
 use aes::cipher::{generic_array::GenericArray, BlockDecrypt, BlockEncrypt, KeyInit};
 use aes::Aes256;
+use doubao_voice_core::AsrEngineKind;
 use md5::{Digest, Md5};
 
 pub const HOST: &str = "wetype.weixin.qq.com";
@@ -43,6 +47,40 @@ pub fn aes256_ecb_decrypt(key: &[u8; 32], ciphertext: &[u8]) -> Result<Vec<u8>, 
     Ok(pkcs7_unpad(&buf)?.to_vec())
 }
 
+/// Compresses and encrypts a WeType protobuf body with Snappy + AES-256-ECB.
+pub fn seal_body(key: &[u8; 32], raw_protobuf: &[u8]) -> Vec<u8> {
+    let compressed = snappy_compress(raw_protobuf);
+    aes256_ecb_encrypt(key, &compressed)
+}
+
+/// Decrypts and decompresses a WeType response body with AES-256-ECB + Snappy.
+pub fn open_body(key: &[u8; 32], sealed: &[u8]) -> Result<Vec<u8>, AsrError> {
+    let compressed =
+        aes256_ecb_decrypt(key, sealed).map_err(|e| AsrError::Protocol(e.to_string()))?;
+    snappy_decompress(&compressed).map_err(|e| AsrError::Protocol(e.to_string()))
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WeChatEngine;
+
+impl WeChatEngine {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl AsrEngine for WeChatEngine {
+    fn kind(&self) -> AsrEngineKind {
+        AsrEngineKind::Wetype
+    }
+
+    fn start_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
+        // WeType requires 16 kbps / 20 ms Opus frames encoded via `app/opus.dll`.
+        let _encoder = OpusEncoder::new(16_000, 20, OpusApplication::Voip)?;
+        Err(AsrError::NotImplemented(AsrEngineKind::Wetype))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -53,5 +91,13 @@ mod tests {
         let pt = aes256_ecb_decrypt(BOOT_KEY, &ct).unwrap();
         assert_eq!(pt, b"wetype-voice-test");
         assert_eq!(md5_upper(b"abc"), "900150983CD24FB0D6963F7D28E17F72");
+    }
+
+    #[test]
+    fn seal_and_open_body_roundtrip() {
+        let raw = b"\x08\x01\x12\x0cwetype-hello";
+        let sealed = seal_body(BOOT_KEY, raw);
+        let opened = open_body(BOOT_KEY, &sealed).unwrap();
+        assert_eq!(opened, raw);
     }
 }

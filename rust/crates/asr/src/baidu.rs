@@ -1,5 +1,8 @@
+use crate::opus::{OpusApplication, OpusEncoder};
+use crate::{AsrEngine, AsrError, AsrSession};
+use doubao_voice_core::AsrEngineKind;
 use flate2::{write::DeflateEncoder, Compression};
-use serde_json::json;
+use serde_json::{json, Value};
 use std::io::Write;
 
 pub const HOST: &str = "vse.baidu.com";
@@ -72,6 +75,88 @@ pub fn build_start_packet(sn: &str, cuid: &str) -> Vec<u8> {
     pack_packet(0, &payload)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BaiduDownEvent {
+    Ignore,
+    Text { text: String, is_final: bool },
+    Error(String),
+    Done,
+}
+
+/// Parses a single Baidu `/v2/down` frame (`typ` + JSON body).
+pub fn parse_down_frame(typ: u8, body: &[u8]) -> BaiduDownEvent {
+    if typ == 243 {
+        return BaiduDownEvent::Done;
+    }
+    if typ == 244 || body.is_empty() {
+        return BaiduDownEvent::Ignore;
+    }
+    let Ok(obj) = serde_json::from_slice::<Value>(body) else {
+        return BaiduDownEvent::Ignore;
+    };
+    let is_final = obj.get("result_type").and_then(Value::as_str) == Some("TS_RESULT_TYPE_ONEBSET");
+    if let Some(word) = obj
+        .get("result")
+        .and_then(|r| r.get("word"))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+    {
+        return BaiduDownEvent::Text {
+            text: word.to_string(),
+            is_final,
+        };
+    }
+    let err_no = obj.get("err_no").and_then(Value::as_i64).unwrap_or(0);
+    if err_no != 0 {
+        let msg = obj
+            .get("err_msg")
+            .and_then(Value::as_str)
+            .unwrap_or("baidu server error")
+            .to_string();
+        return BaiduDownEvent::Error(format!("{err_no}: {msg}"));
+    }
+    if is_final {
+        BaiduDownEvent::Done
+    } else {
+        BaiduDownEvent::Ignore
+    }
+}
+
+/// Builds an Opus audio batch packet (`first` prepends `0x44 0x00 0x00 0x00`).
+pub fn build_audio_batch_packet(encoded_frames: &[Vec<u8>], first: bool) -> Vec<u8> {
+    let total: usize = encoded_frames.iter().map(Vec::len).sum();
+    let mut payload = Vec::with_capacity(total + if first { 4 } else { 0 });
+    if first {
+        payload.extend_from_slice(&[0x44, 0x00, 0x00, 0x00]);
+    }
+    for frame in encoded_frames {
+        payload.extend_from_slice(frame);
+    }
+    pack_packet(1, &payload)
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct BaiduEngine;
+
+impl BaiduEngine {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl AsrEngine for BaiduEngine {
+    fn kind(&self) -> AsrEngineKind {
+        AsrEngineKind::Baidu
+    }
+
+    fn start_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
+        // Baidu requires 32 kbps / 10 ms Opus frames encoded via `app/opus.dll`.
+        let _encoder = OpusEncoder::new(32_000, 10, OpusApplication::Audio)?;
+        Err(AsrError::NotImplemented(AsrEngineKind::Baidu))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,7 +174,8 @@ mod tests {
         assert_eq!(&payload[2..10], &[8, 0, 0, 0, 0, 0, 0, 3]);
 
         let deflated = &payload[10..payload.len() - 8];
-        let crc = u32::from_le_bytes(payload[payload.len() - 8..payload.len() - 4].try_into().unwrap());
+        let crc =
+            u32::from_le_bytes(payload[payload.len() - 8..payload.len() - 4].try_into().unwrap());
         let raw_len = u32::from_le_bytes(payload[payload.len() - 4..].try_into().unwrap()) as usize;
 
         let mut raw = Vec::new();
@@ -98,5 +184,26 @@ mod tests {
         assert_eq!(crc32fast::hash(&raw), crc);
         let json_str = String::from_utf8(raw).unwrap();
         assert!(json_str.contains("\"cuid\":\"CUID|ABC\""));
+    }
+
+    #[test]
+    fn parses_downlink_text_error_and_done_frames() {
+        assert_eq!(parse_down_frame(243, b""), BaiduDownEvent::Done);
+        assert_eq!(parse_down_frame(244, b"{}"), BaiduDownEvent::Ignore);
+        assert_eq!(
+            parse_down_frame(
+                1,
+                r#"{"result":{"word":["你好百度"]},"result_type":"TS_RESULT_TYPE_ONEBSET"}"#
+                    .as_bytes()
+            ),
+            BaiduDownEvent::Text {
+                text: "你好百度".to_string(),
+                is_final: true
+            }
+        );
+        assert_eq!(
+            parse_down_frame(1, br#"{"err_no":3001,"err_msg":"bad request"}"#),
+            BaiduDownEvent::Error("3001: bad request".to_string())
+        );
     }
 }

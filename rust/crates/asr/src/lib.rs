@@ -1,6 +1,7 @@
 pub mod baidu;
 pub mod doubao;
 pub mod ifly;
+pub mod opus;
 pub mod proto;
 pub mod qwen;
 pub mod smart;
@@ -62,11 +63,15 @@ pub trait AsrEngine: Send + Sync {
     fn start_session(&self) -> Result<Box<dyn AsrSession>, AsrError>;
 }
 
-/// Creates a live ASR engine instance for the requested kind.
+/// Creates an ASR engine instance for the requested kind.
 pub fn create_engine(kind: AsrEngineKind) -> Result<Box<dyn AsrEngine>, AsrError> {
     match kind {
         AsrEngineKind::Ifly => Ok(Box::new(ifly::IflyEngine::new())),
-        other => Err(AsrError::NotImplemented(other)),
+        AsrEngineKind::Qwen => Ok(Box::new(qwen::QwenEngine::new())),
+        AsrEngineKind::DoubaoApi => Ok(Box::new(doubao::DoubaoApiEngine::new())),
+        AsrEngineKind::Baidu => Ok(Box::new(baidu::BaiduEngine::new())),
+        AsrEngineKind::Wetype => Ok(Box::new(wetype::WeChatEngine::new())),
+        AsrEngineKind::Doubao => Err(AsrError::NotImplemented(AsrEngineKind::Doubao)),
     }
 }
 

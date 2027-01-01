@@ -20,3 +20,4 @@ hex = "0.4"
 httpdate = "1"
 ureq = { version = "3", features = ["json"] }
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+uuid = { version = "1", features = ["v4"] }

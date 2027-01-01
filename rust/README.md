@@ -6,7 +6,7 @@ This directory holds the incremental Rust rewrite of `DoubaoVoiceIME` on the `ru
 
 - `crates/core`: `config.json` schema/IO, `hotwords.txt` parser and punctuation-tolerant replacer, paragraph/punctuation text formatter, engine definitions.
 - `crates/audio`: 16 kHz mono PCM constants, lock-free-friendly `PreRollBuffer` ring buffer, atomic `PeakMeter`, `WavPcm16` reader/40 ms chunker, `AudioFanout`.
-- `crates/asr`: Unified `AsrEngine`/`AsrSession` traits, protobuf varint wire codec, PKCS#7, Snappy codec, protocol framing/auth for all 5 cloud engines, live **iFlytek IAT v2 WSS** client (`tungstenite` + `rustls`), and live **`smart::organize` HTTP** client (`ureq` + `rustls`).
+- `crates/asr`: Unified `AsrEngine`/`AsrSession` traits (`create_engine()` wired for all 5 cloud engines), protobuf varint wire codec, PKCS#7, Snappy codec, live **iFlytek IAT v2** & **Qwen** WSS clients (`tungstenite` + `rustls`), live **`smart::organize`** HTTP client (`ureq` + `rustls`), Doubao device registration & sentence tracker, Baidu downlink parser, WeType Snappy+AES sealer, and shared `OpusEncoder` seam (`app/opus.dll` FFI pending for Windows Opus engines).
 - `crates/win-platform`: PR #25 full-format clipboard snapshot policy and sequence-number guard, exact-modifier hotkey matching, WeChat 4.x Qt injection strategy (Win32 `windows-rs` bindings next).
 - `crates/ui`: **CPUI** (`=0.4.3`, CPU-rendered native UI, Apache-2.0) Settings window wired directly to `doubao-voice-core::Config` (`cargo run -p doubao-voice-ui`).
 - `crates/app`: CLI argument parser matching `README.md`, deterministic `AppState` machine, and live `--once --wav FILE --engine ifly` recognition pipeline (with hotwords, text formatting, and optional smart organize).
