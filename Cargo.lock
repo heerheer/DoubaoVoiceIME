@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "doubao-voice"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "doubao-voice-asr",
  "doubao-voice-audio",
@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "doubao-voice-asr"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -1118,14 +1118,14 @@ dependencies = [
 
 [[package]]
 name = "doubao-voice-audio"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cpal",
 ]
 
 [[package]]
 name = "doubao-voice-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "regex",
  "serde",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "doubao-voice-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "cpui",
  "doubao-voice-asr",
@@ -1146,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "doubao-voice-update"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "doubao-voice-core",
  "hex",
@@ -1158,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "doubao-voice-win-platform"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "windows-sys 0.59.0",
 ]
