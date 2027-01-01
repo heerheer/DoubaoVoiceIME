@@ -25,6 +25,25 @@ pub enum TriggerKey {
     Named(String),
 }
 
+/// Computes effective held modifiers for exact matching against `trigger`.
+///
+/// When the trigger key itself is `RightAlt` (or `LeftAlt`), that key must not
+/// be counted as an extra held `Alt` modifier.
+pub fn effective_modifiers(
+    ctrl: bool,
+    lalt: bool,
+    ralt: bool,
+    shift: bool,
+    trigger: &TriggerKey,
+) -> Modifiers {
+    let alt = match trigger {
+        TriggerKey::RightAlt => lalt,
+        TriggerKey::LeftAlt => ralt,
+        _ => lalt || ralt,
+    };
+    Modifiers { ctrl, alt, shift }
+}
+
 impl HotkeySpec {
     pub fn parse(raw: &str) -> Option<Self> {
         let mut modifiers = Modifiers::default();
@@ -104,6 +123,25 @@ mod tests {
                 shift: true,
             },
             &TriggerKey::RightAlt
+        ));
+    }
+
+    #[test]
+    fn effective_modifiers_excludes_self_alt_trigger() {
+        let ralt = HotkeySpec::parse("RALT").unwrap();
+        let mods = effective_modifiers(false, false, true, false, &TriggerKey::RightAlt);
+        assert!(ralt.matches_exact(mods, &TriggerKey::RightAlt));
+
+        let with_lalt = effective_modifiers(false, true, true, false, &TriggerKey::RightAlt);
+        assert!(!ralt.matches_exact(with_lalt, &TriggerKey::RightAlt));
+
+        let with_shift = effective_modifiers(false, false, true, true, &TriggerKey::RightAlt);
+        assert!(!ralt.matches_exact(with_shift, &TriggerKey::RightAlt));
+
+        let lalt = HotkeySpec::parse("LALT").unwrap();
+        assert!(lalt.matches_exact(
+            effective_modifiers(false, true, false, false, &TriggerKey::LeftAlt),
+            &TriggerKey::LeftAlt
         ));
     }
 }

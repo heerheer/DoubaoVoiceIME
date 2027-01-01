@@ -1,12 +1,39 @@
 use std::mem::size_of;
-use windows_sys::Win32::Foundation::HWND;
+use std::ptr;
+use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION, WM_APP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, TrackPopupMenu, TranslateMessage, IDI_APPLICATION, MF_SEPARATOR,
+    MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
+};
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 1;
+
+const MENU_SETTINGS: usize = 1001;
+const MENU_RELOAD: usize = 1002;
+const MENU_QUIT: usize = 1003;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    OpenSettings,
+    ReloadConfig,
+    Quit,
+}
+
+static TRAY_TX: OnceLock<Mutex<Sender<TrayAction>>> = OnceLock::new();
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
 
 fn write_tip(dst: &mut [u16; 128], tip: &str) {
     dst.fill(0);
@@ -29,7 +56,7 @@ impl TrayIcon {
         data.uID = id;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_TRAY_ICON;
-        data.hIcon = unsafe { LoadIconW(std::ptr::null_mut(), IDI_APPLICATION) };
+        data.hIcon = unsafe { LoadIconW(ptr::null_mut(), IDI_APPLICATION) };
         write_tip(&mut data.szTip, tooltip);
 
         let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
@@ -60,4 +87,121 @@ impl Drop for TrayIcon {
             Shell_NotifyIconW(NIM_DELETE, &data);
         }
     }
+}
+
+fn emit(action: TrayAction) {
+    if let Some(m) = TRAY_TX.get() {
+        if let Ok(tx) = m.lock() {
+            let _ = tx.send(action);
+        }
+    }
+}
+
+unsafe fn show_context_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let settings_lbl = to_wide_null("设置…");
+    let reload_lbl = to_wide_null("重新加载配置");
+    let quit_lbl = to_wide_null("退出");
+
+    AppendMenuW(menu, MF_STRING, MENU_SETTINGS, settings_lbl.as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_RELOAD, reload_lbl.as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    AppendMenuW(menu, MF_STRING, MENU_QUIT, quit_lbl.as_ptr());
+
+    let mut pt = POINT { x: 0, y: 0 };
+    GetCursorPos(&mut pt);
+    SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        ptr::null(),
+    );
+    DestroyMenu(menu);
+
+    match cmd as usize {
+        MENU_SETTINGS => emit(TrayAction::OpenSettings),
+        MENU_RELOAD => emit(TrayAction::ReloadConfig),
+        MENU_QUIT => {
+            emit(TrayAction::Quit);
+            PostQuitMessage(0);
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_TRAY_ICON => match lparam as u32 {
+            WM_LBUTTONDBLCLK => {
+                emit(TrayAction::OpenSettings);
+                0
+            }
+            WM_RBUTTONUP => {
+                show_context_menu(hwnd);
+                0
+            }
+            _ => 0,
+        },
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Runs a hidden Win32 tray message window and popup context menu on the current thread.
+pub fn run_tray_loop(tooltip: String, tx: Sender<TrayAction>) -> Result<(), String> {
+    let _ = TRAY_TX.set(Mutex::new(tx));
+    let class_name = to_wide_null("DoubaoVoiceRustTray");
+    let window_title = to_wide_null("DoubaoVoiceRustTrayWindow");
+
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let mut wc: WNDCLASSW = std::mem::zeroed();
+        wc.lpfnWndProc = Some(wnd_proc);
+        wc.hInstance = hinst;
+        wc.lpszClassName = class_name.as_ptr();
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            window_title.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null(),
+        );
+        if hwnd.is_null() {
+            return Err("CreateWindowExW for tray failed".to_string());
+        }
+
+        let _icon = TrayIcon::add(hwnd, 1, &tooltip)?;
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        drop(_icon);
+        DestroyWindow(hwnd);
+    }
+    Ok(())
 }

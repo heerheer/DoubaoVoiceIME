@@ -1,12 +1,13 @@
 mod cli;
+mod daemon;
 mod state;
 
 use cli::CliArgs;
-use doubao_voice_asr::{create_engine, smart, SmartOutcome};
+use doubao_voice_asr::create_engine;
 use doubao_voice_audio::WavPcm16;
-use doubao_voice_core::{apply_hotwords, format_text, load_hotwords, Config, APP_RELEASE};
+use doubao_voice_core::{Config, APP_RELEASE};
 use std::env;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -17,6 +18,16 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if args.settings {
+        return match doubao_voice_ui::run_settings(PathBuf::from("config.json")) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("settings UI error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     let cfg = Config::load(Path::new("config.json"));
     let engine_kind = args.engine.unwrap_or(cfg.asr_engine);
@@ -66,25 +77,21 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let rules = load_hotwords(Path::new("hotwords.txt"));
-            let mut formatted = apply_hotwords(
-                &format_text(
-                    &raw_text,
-                    cfg.punctuation_mode,
-                    cfg.paragraph_mode,
-                    cfg.short_punct_chars,
-                ),
-                &rules,
-            );
-            if cfg.smart_text {
-                if let Ok(SmartOutcome::Rewritten(rewritten)) = smart::organize(&formatted, 15) {
-                    formatted = apply_hotwords(&rewritten, &rules);
-                }
-            }
+            let formatted = daemon::postprocess_text(&raw_text, &cfg, Path::new("hotwords.txt"));
             println!("result: {formatted}");
         }
+        return ExitCode::SUCCESS;
     }
 
-    let _ = state::AppState::Idle;
-    ExitCode::SUCCESS
+    #[cfg(windows)]
+    {
+        return daemon::run_daemon(&args);
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = state::AppState::Idle;
+        println!("Live daemon mode is Windows-only; use --wav FILE --once or --settings.");
+        ExitCode::SUCCESS
+    }
 }

@@ -1,0 +1,475 @@
+use doubao_voice_asr::{smart, AsrError, AsrSession, SmartOutcome};
+use doubao_voice_audio::AudioSink;
+use doubao_voice_core::{apply_hotwords, format_text, load_hotwords, Config};
+use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Sender},
+    Arc, Mutex,
+};
+use std::thread::{self, JoinHandle};
+
+/// Non-blocking audio sink that queues PCM chunks over an `mpsc` channel to a
+/// dedicated feeder thread driving an active `AsrSession`.
+pub struct SessionAudioSink {
+    tx: Mutex<Option<Sender<Vec<u8>>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl AudioSink for SessionAudioSink {
+    fn push(&self, pcm_bytes: &[u8]) {
+        if self.cancelled.load(Ordering::Relaxed) || pcm_bytes.is_empty() {
+            return;
+        }
+        if let Ok(guard) = self.tx.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(pcm_bytes.to_vec());
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub struct SessionHandle {
+    sink: Arc<SessionAudioSink>,
+    worker: Option<JoinHandle<Result<String, AsrError>>>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl SessionAudioSink {
+    pub fn start(mut session: Box<dyn AsrSession>) -> (Arc<Self>, SessionHandle) {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::clone(&cancelled);
+
+        let worker = thread::spawn(move || {
+            for chunk in rx {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    session.cancel();
+                    return Err(AsrError::EmptyResult);
+                }
+                let _ = session.push_pcm(&chunk);
+            }
+            if cancel_flag.load(Ordering::Relaxed) {
+                session.cancel();
+                Err(AsrError::EmptyResult)
+            } else {
+                session.finish()
+            }
+        });
+
+        let sink = Arc::new(Self {
+            tx: Mutex::new(Some(tx)),
+            cancelled,
+        });
+        let handle = SessionHandle {
+            sink: Arc::clone(&sink),
+            worker: Some(worker),
+        };
+        (sink, handle)
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl SessionHandle {
+    pub fn finish(mut self) -> Result<String, AsrError> {
+        if let Ok(mut guard) = self.sink.tx.lock() {
+            guard.take();
+        }
+        match self.worker.take() {
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err(AsrError::Protocol("session thread panicked".to_string()))),
+            None => Err(AsrError::EmptyResult),
+        }
+    }
+
+    pub fn cancel(mut self) {
+        self.sink.cancelled.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.sink.tx.lock() {
+            guard.take();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Applies formatting, hotword replacement, and optional smart text organization.
+pub fn postprocess_text(raw_text: &str, cfg: &Config, hotwords_path: &Path) -> String {
+    let rules = load_hotwords(hotwords_path);
+    let mut formatted = apply_hotwords(
+        &format_text(
+            raw_text,
+            cfg.punctuation_mode,
+            cfg.paragraph_mode,
+            cfg.short_punct_chars,
+        ),
+        &rules,
+    );
+    if cfg.smart_text && !formatted.trim().is_empty() {
+        if let Ok(SmartOutcome::Rewritten(rewritten)) = smart::organize(&formatted, 15) {
+            formatted = apply_hotwords(&rewritten, &rules);
+        }
+    }
+    formatted
+}
+
+#[cfg(windows)]
+mod win {
+    use super::{postprocess_text, SessionAudioSink, SessionHandle};
+    use crate::cli::CliArgs;
+    use crate::state::{AppEffect, AppEvent, AppState};
+    use doubao_voice_asr::create_engine;
+    use doubao_voice_audio::{MicCapture, PeakMeter};
+    use doubao_voice_core::config::MicMode;
+    use doubao_voice_core::{Config, APP_RELEASE, DEFAULT_HOTKEY};
+    use doubao_voice_win_platform::hooks::{self, HookEvent};
+    use doubao_voice_win_platform::tray::{self, TrayAction};
+    use doubao_voice_win_platform::win32::{self, SingleInstance};
+    use doubao_voice_win_platform::HotkeySpec;
+    use std::path::Path;
+    use std::process::{Command, ExitCode};
+    use std::sync::{mpsc, Arc};
+    use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const SINGLE_INSTANCE_MUTEX: &str = "Local\\DoubaoVoiceIME_Rust_SingleInstance";
+
+    enum DaemonEvent {
+        Hook(HookEvent),
+        Tray(TrayAction),
+    }
+
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64
+    }
+
+    fn mic_device_name(cfg: &Config) -> Option<String> {
+        cfg.mic_device
+            .as_ref()
+            .and_then(|v| v.get("name"))
+            .and_then(|n| n.as_str())
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    fn open_mic(cfg: &Config, meter: &Arc<PeakMeter>) -> Option<MicCapture> {
+        let dev = mic_device_name(cfg);
+        match MicCapture::open(dev.as_deref(), Arc::clone(meter)) {
+            Ok(mic) => Some(mic),
+            Err(err) => {
+                eprintln!("warning: mic open failed: {err}");
+                None
+            }
+        }
+    }
+
+    fn parse_hotkey(raw: &str) -> HotkeySpec {
+        HotkeySpec::parse(raw)
+            .or_else(|| HotkeySpec::parse(DEFAULT_HOTKEY))
+            .expect("valid default hotkey")
+    }
+
+    fn parse_commit_key(raw: &str) -> Option<doubao_voice_win_platform::TriggerKey> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        HotkeySpec::parse(trimmed).map(|s| s.trigger)
+    }
+
+    fn spawn_settings_window() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Err(err) = Command::new(exe).arg("--settings").spawn() {
+                eprintln!("warning: failed to spawn --settings window: {err}");
+            }
+        }
+    }
+
+    fn finish_and_inject(
+        handle: SessionHandle,
+        args: &CliArgs,
+        cfg: &Config,
+        hotwords_path: &Path,
+    ) {
+        match handle.finish() {
+            Ok(raw) => {
+                let text = postprocess_text(&raw, cfg, hotwords_path);
+                if text.trim().is_empty() {
+                    return;
+                }
+                if args.no_inject {
+                    println!("result (no-inject): {text}");
+                } else {
+                    let ok = win32::inject_text(args.inject, &text, cfg.clipboard_backup);
+                    if args.verbose {
+                        println!("inject ok={ok} len={} text={text}", text.chars().count());
+                    }
+                }
+            }
+            Err(err) => {
+                if args.verbose {
+                    eprintln!("asr error: {err}");
+                }
+            }
+        }
+    }
+
+    pub fn run_daemon(args: &CliArgs) -> ExitCode {
+        let _guard = match SingleInstance::acquire(SINGLE_INSTANCE_MUTEX) {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                eprintln!("DoubaoVoice is already running.");
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("single-instance mutex error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let config_path = Path::new("config.json");
+        let hotwords_path = Path::new("hotwords.txt");
+        let mut cfg = Config::load(config_path);
+        let engine_kind = args.engine.unwrap_or(cfg.asr_engine);
+        println!("DoubaoVoice daemon v{APP_RELEASE} ready (engine={engine_kind}, hotkey={})", cfg.hotkey);
+
+        let meter = Arc::new(PeakMeter::new());
+        let mut mic = if cfg.mic_mode == MicMode::Always {
+            open_mic(&cfg, &meter)
+        } else {
+            None
+        };
+
+        let (tx, rx) = mpsc::channel::<DaemonEvent>();
+
+        let hook_tx = tx.clone();
+        let initial_spec = parse_hotkey(&cfg.hotkey);
+        let initial_commit = parse_commit_key(&cfg.commit_key);
+        thread::spawn(move || {
+            let (htx, hrx) = mpsc::channel::<HookEvent>();
+            let fwd = thread::spawn(move || {
+                for ev in hrx {
+                    if hook_tx.send(DaemonEvent::Hook(ev)).is_err() {
+                        break;
+                    }
+                }
+            });
+            if let Err(err) = hooks::run_hook_loop(initial_spec, initial_commit, htx) {
+                eprintln!("hook loop error: {err}");
+            }
+            let _ = fwd.join();
+        });
+
+        if !args.no_tray {
+            let tray_tx = tx.clone();
+            let tooltip = format!("豆包语音输入 v{APP_RELEASE}");
+            thread::spawn(move || {
+                let (ttx, trx) = mpsc::channel::<TrayAction>();
+                let fwd = thread::spawn(move || {
+                    for action in trx {
+                        if tray_tx.send(DaemonEvent::Tray(action)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                if let Err(err) = tray::run_tray_loop(tooltip, ttx) {
+                    eprintln!("tray loop error: {err}");
+                }
+                let _ = fwd.join();
+            });
+        }
+        drop(tx);
+
+        let mut state = AppState::Idle;
+        let mut active_session: Option<SessionHandle> = None;
+
+        for event in rx {
+            match event {
+                DaemonEvent::Tray(TrayAction::OpenSettings) => {
+                    spawn_settings_window();
+                }
+                DaemonEvent::Tray(TrayAction::ReloadConfig) => {
+                    cfg = Config::load(config_path);
+                    hooks::update_hotkey(parse_hotkey(&cfg.hotkey), parse_commit_key(&cfg.commit_key));
+                    if cfg.mic_mode == MicMode::Always {
+                        if mic.is_none() {
+                            mic = open_mic(&cfg, &meter);
+                        }
+                    } else if active_session.is_none() {
+                        mic = None;
+                    }
+                    println!("config reloaded (engine={}, hotkey={})", cfg.asr_engine, cfg.hotkey);
+                }
+                DaemonEvent::Tray(TrayAction::Quit) => {
+                    if let Some(m) = mic.as_ref() {
+                        m.detach();
+                    }
+                    if let Some(handle) = active_session.take() {
+                        handle.cancel();
+                    }
+                    break;
+                }
+                DaemonEvent::Hook(HookEvent::HotkeyDown) => {
+                    if !matches!(state, AppState::Idle) {
+                        continue;
+                    }
+                    cfg = Config::load(config_path);
+                    let (next_state, effect) =
+                        state.transition(AppEvent::HotkeyPressed { now_ms: now_ms() });
+                    state = next_state;
+                    if effect == AppEffect::StartCapture {
+                        if mic.is_none() {
+                            mic = open_mic(&cfg, &meter);
+                        }
+                        let kind = args.engine.unwrap_or(cfg.asr_engine);
+                        match create_engine(kind).and_then(|e| e.start_session()) {
+                            Ok(sess) => {
+                                let (sink, handle) = SessionAudioSink::start(sess);
+                                if let Some(m) = mic.as_ref() {
+                                    m.attach(sink);
+                                }
+                                active_session = Some(handle);
+                                if args.verbose {
+                                    println!("recording started (engine={kind})");
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("start session error: {err}");
+                                if cfg.mic_mode == MicMode::Press {
+                                    mic = None;
+                                }
+                                state = AppState::Idle;
+                            }
+                        }
+                    }
+                }
+                DaemonEvent::Hook(HookEvent::HotkeyUp) => {
+                    let (next_state, effect) = state.transition(AppEvent::HotkeyReleased {
+                        now_ms: now_ms(),
+                        min_hold_ms: cfg.min_hold_ms as u64,
+                    });
+                    state = next_state;
+                    if let Some(m) = mic.as_ref() {
+                        m.detach();
+                    }
+                    if cfg.mic_mode == MicMode::Press {
+                        mic = None;
+                    }
+                    match effect {
+                        AppEffect::CancelSession => {
+                            if let Some(handle) = active_session.take() {
+                                handle.cancel();
+                            }
+                            state = AppState::Idle;
+                        }
+                        AppEffect::StopCaptureAndRecognize => {
+                            if let Some(handle) = active_session.take() {
+                                finish_and_inject(handle, args, &cfg, hotwords_path);
+                            }
+                            state = AppState::Idle;
+                        }
+                        _ => {}
+                    }
+                }
+                DaemonEvent::Hook(HookEvent::CommitNow) => {
+                    if let Some(m) = mic.as_ref() {
+                        m.detach();
+                    }
+                    if cfg.mic_mode == MicMode::Press {
+                        mic = None;
+                    }
+                    if let Some(handle) = active_session.take() {
+                        finish_and_inject(handle, args, &cfg, hotwords_path);
+                    }
+                    state = AppState::Idle;
+                }
+                DaemonEvent::Hook(HookEvent::Cancel) => {
+                    if let Some(m) = mic.as_ref() {
+                        m.detach();
+                    }
+                    if cfg.mic_mode == MicMode::Press {
+                        mic = None;
+                    }
+                    if let Some(handle) = active_session.take() {
+                        handle.cancel();
+                    }
+                    state = AppState::Idle;
+                }
+            }
+        }
+
+        ExitCode::SUCCESS
+    }
+}
+
+#[cfg(windows)]
+pub use win::run_daemon;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doubao_voice_core::{ParagraphMode, PunctuationMode};
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct MockSession {
+        received: Vec<u8>,
+        cancelled: bool,
+    }
+
+    impl AsrSession for MockSession {
+        fn push_pcm(&mut self, pcm_bytes: &[u8]) -> Result<(), AsrError> {
+            self.received.extend_from_slice(pcm_bytes);
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<String, AsrError> {
+            if self.cancelled {
+                Err(AsrError::EmptyResult)
+            } else {
+                Ok(format!("len={}", self.received.len()))
+            }
+        }
+
+        fn cancel(&mut self) {
+            self.cancelled = true;
+        }
+    }
+
+    #[test]
+    fn session_audio_sink_delivers_pcm_and_finishes() {
+        let mock = Box::new(MockSession {
+            received: Vec::new(),
+            cancelled: false,
+        });
+        let (sink, handle) = SessionAudioSink::start(mock);
+        sink.push(&[1, 2, 3, 4]);
+        sink.push(&[5, 6]);
+        let result = handle.finish().unwrap();
+        assert_eq!(result, "len=6");
+    }
+
+    #[test]
+    fn postprocess_applies_format_and_hotwords_without_network() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let hw_path = std::env::temp_dir().join(format!("doubao_voice_hw_{unique}.txt"));
+        fs::write(&hw_path, "豆包 -> Doubao\n").unwrap();
+
+        let mut cfg = Config::default();
+        cfg.punctuation_mode = PunctuationMode::RemovePeriod;
+        cfg.paragraph_mode = ParagraphMode::None;
+        cfg.smart_text = false;
+
+        let out = postprocess_text("你好豆包。", &cfg, &hw_path);
+        assert_eq!(out, "你好Doubao");
+        let _ = fs::remove_file(&hw_path);
+    }
+}

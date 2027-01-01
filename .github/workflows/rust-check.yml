@@ -18,7 +18,16 @@ jobs:
       run:
         working-directory: rust
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace
       - run: cargo build --workspace --release
+      - name: Upload Windows binary artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: DoubaoVoice-rust-${{ github.sha }}
+          path: |
+            rust/target/release/doubao-voice.exe
+            app/opus.dll
+          if-no-files-found: error

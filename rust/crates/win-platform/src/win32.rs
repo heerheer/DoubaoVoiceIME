@@ -2,12 +2,15 @@ use crate::clipboard::{
     should_restore_after_paste, should_skip_format, ClipboardEntry, ClipboardSnapshot,
     CF_DIBV5, CF_UNICODETEXT,
 };
+use crate::inject::{choose_inject_strategy, is_qt_window_class, InjectMode, InjectStrategy};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr;
 use std::thread;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, GlobalFree, ERROR_ALREADY_EXISTS, HANDLE, HGLOBAL,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardFormatNameW, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
@@ -16,11 +19,46 @@ use windows_sys::Win32::System::DataExchange::{
 use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-    VK_RETURN, VK_SHIFT,
+    VK_CONTROL, VK_RETURN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+
+/// RAII handle for a named Windows mutex guaranteeing a single daemon instance.
+pub struct SingleInstance {
+    handle: HANDLE,
+}
+
+impl SingleInstance {
+    /// Returns `Ok(Some(guard))` when acquired, or `Ok(None)` if another instance already holds it.
+    pub fn acquire(name: &str) -> Result<Option<Self>, String> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let handle = CreateMutexW(ptr::null(), 0, wide.as_ptr());
+            if handle.is_null() {
+                return Err("CreateMutexW failed".to_string());
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return Ok(None);
+            }
+            Ok(Some(Self { handle }))
+        }
+    }
+}
+
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
 
 pub fn foreground_window_class() -> String {
     unsafe {
@@ -102,6 +140,39 @@ pub fn snapshot_clipboard() -> Option<ClipboardSnapshot> {
     }
 }
 
+/// Writes UTF-16 text to `CF_UNICODETEXT` and returns the post-write clipboard sequence number.
+pub fn set_clipboard_unicode_text(text: &str) -> Option<u32> {
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = utf16.len() * size_of::<u16>();
+    unsafe {
+        if OpenClipboard(ptr::null_mut()) == 0 {
+            return None;
+        }
+        EmptyClipboard();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len);
+        if hmem.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return None;
+        }
+        ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+        GlobalUnlock(hmem);
+        let ok = !SetClipboardData(CF_UNICODETEXT, hmem as *mut c_void).is_null();
+        if !ok {
+            GlobalFree(hmem);
+            CloseClipboard();
+            return None;
+        }
+        CloseClipboard();
+        Some(clipboard_sequence_number())
+    }
+}
+
 /// Restores a previously captured snapshot only if the clipboard sequence number
 /// has not changed since our paste write.
 pub fn restore_clipboard(snapshot: &ClipboardSnapshot, seq_after_write: u32) -> bool {
@@ -164,6 +235,20 @@ fn unicode_event(unit: u16, up: bool) -> INPUT {
     }
 }
 
+/// Sends `Ctrl+V` via `SendInput`.
+pub fn send_ctrl_v() {
+    const VK_V: u16 = 0x56;
+    let events = [
+        vk_event(VK_CONTROL, false),
+        vk_event(VK_V, false),
+        vk_event(VK_V, true),
+        vk_event(VK_CONTROL, true),
+    ];
+    unsafe {
+        SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32);
+    }
+}
+
 /// Sends Unicode text via `SendInput`, mapping `\n` to `Shift+Enter` so chat
 /// input boxes do not prematurely submit messages.
 pub fn send_unicode_text(text: &str, char_delay_ms: u64) -> u32 {
@@ -195,4 +280,46 @@ pub fn send_unicode_text(text: &str, char_delay_ms: u64) -> u32 {
         }
     }
     sent
+}
+
+/// Unified text injection respecting `InjectMode`, WeChat 4.x Qt snapshot paste (PR #25),
+/// and optional clipboard fallback when injection fails.
+pub fn inject_text(mode: InjectMode, text: &str, clipboard_backup: bool) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let cls = foreground_window_class();
+    let needs_snap =
+        mode == InjectMode::Paste || (mode == InjectMode::Auto && is_qt_window_class(&cls));
+    let snap = if needs_snap {
+        snapshot_clipboard()
+    } else {
+        None
+    };
+
+    let strategy = choose_inject_strategy(mode, &cls, snap.is_some());
+    let ok = match strategy {
+        InjectStrategy::ClipboardPasteWithSnapshot => {
+            if let Some(seq) = set_clipboard_unicode_text(text) {
+                thread::sleep(Duration::from_millis(50));
+                send_ctrl_v();
+                if let Some(snapshot) = snap {
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(250));
+                        restore_clipboard(&snapshot, seq);
+                    });
+                }
+                true
+            } else {
+                false
+            }
+        }
+        InjectStrategy::UnicodeSlowQt => send_unicode_text(text, 20) > 0,
+        InjectStrategy::UnicodeDirect => send_unicode_text(text, 0) > 0,
+    };
+
+    if !ok && clipboard_backup {
+        let _ = set_clipboard_unicode_text(text);
+    }
+    ok
 }

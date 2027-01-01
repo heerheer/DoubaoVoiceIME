@@ -1083,6 +1083,7 @@ dependencies = [
  "doubao-voice-asr",
  "doubao-voice-audio",
  "doubao-voice-core",
+ "doubao-voice-ui",
  "doubao-voice-win-platform",
 ]
 

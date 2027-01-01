@@ -1,11 +1,11 @@
-use crate::hotkey::{HotkeySpec, Modifiers, TriggerKey};
+use crate::hotkey::{effective_modifiers, HotkeySpec, Modifiers, TriggerKey};
 use std::sync::mpsc::Sender;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_F1, VK_F12, VK_LMENU, VK_MENU, VK_RETURN,
-    VK_RMENU, VK_SHIFT, VK_SPACE, VK_TAB,
+    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_F1, VK_F12, VK_LMENU, VK_RETURN, VK_RMENU,
+    VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
@@ -18,24 +18,26 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 pub enum HookEvent {
     HotkeyDown,
     HotkeyUp,
+    CommitNow,
     Cancel,
 }
 
 struct HookContext {
     spec: HotkeySpec,
+    commit_key: Option<TriggerKey>,
     tx: Sender<HookEvent>,
     hotkey_active: bool,
 }
 
-static HOOK_CTX: OnceLock<std::sync::Mutex<HookContext>> = OnceLock::new();
+static HOOK_CTX: OnceLock<Mutex<HookContext>> = OnceLock::new();
 
-fn held_modifiers() -> Modifiers {
+fn held_modifiers_for(trigger: &TriggerKey) -> Modifiers {
     unsafe {
-        Modifiers {
-            ctrl: (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0,
-            alt: (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0,
-            shift: (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0,
-        }
+        let ctrl = (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+        let lalt = (GetAsyncKeyState(VK_LMENU as i32) as u16 & 0x8000) != 0;
+        let ralt = (GetAsyncKeyState(VK_RMENU as i32) as u16 & 0x8000) != 0;
+        let shift = (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+        effective_modifiers(ctrl, lalt, ralt, shift, trigger)
     }
 }
 
@@ -47,7 +49,19 @@ fn vk_to_trigger(vk: u16) -> Option<TriggerKey> {
         x if x == VK_RETURN => Some(TriggerKey::Enter),
         x if x == VK_TAB => Some(TriggerKey::Tab),
         x if (VK_F1..=VK_F12).contains(&x) => Some(TriggerKey::Function((x - VK_F1 + 1) as u8)),
+        0x30..=0x39 | 0x41..=0x5A => Some(TriggerKey::Named(((vk as u8) as char).to_string())),
         _ => None,
+    }
+}
+
+/// Updates the active hotkey and commit-now trigger live without restarting hooks.
+pub fn update_hotkey(spec: HotkeySpec, commit_key: Option<TriggerKey>) {
+    if let Some(mutex) = HOOK_CTX.get() {
+        if let Ok(mut ctx) = mutex.lock() {
+            ctx.spec = spec;
+            ctx.commit_key = commit_key;
+            ctx.hotkey_active = false;
+        }
     }
 }
 
@@ -65,8 +79,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
                     ctx.hotkey_active = false;
                     let _ = ctx.tx.send(HookEvent::Cancel);
                 } else if let Some(trigger) = vk_to_trigger(vk) {
-                    if is_down && !ctx.hotkey_active {
-                        let held = held_modifiers();
+                    if is_down && ctx.hotkey_active && ctx.commit_key.as_ref() == Some(&trigger) {
+                        ctx.hotkey_active = false;
+                        let _ = ctx.tx.send(HookEvent::CommitNow);
+                    } else if is_down && !ctx.hotkey_active {
+                        let held = held_modifiers_for(&trigger);
                         if ctx.spec.matches_exact(held, &trigger) {
                             ctx.hotkey_active = true;
                             let _ = ctx.tx.send(HookEvent::HotkeyDown);
@@ -106,7 +123,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if let (Some(trigger), Some(mutex)) = (trigger, HOOK_CTX.get()) {
             if let Ok(mut ctx) = mutex.lock() {
                 if is_down && !ctx.hotkey_active {
-                    if ctx.spec.matches_exact(held_modifiers(), &trigger) {
+                    let held = held_modifiers_for(&trigger);
+                    if ctx.spec.matches_exact(held, &trigger) {
                         ctx.hotkey_active = true;
                         let _ = ctx.tx.send(HookEvent::HotkeyDown);
                     }
@@ -121,9 +139,14 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
 }
 
 /// Runs the blocking Win32 low-level keyboard & mouse hook message pump on the current thread.
-pub fn run_hook_loop(spec: HotkeySpec, tx: Sender<HookEvent>) -> Result<(), String> {
-    let _ = HOOK_CTX.set(std::sync::Mutex::new(HookContext {
+pub fn run_hook_loop(
+    spec: HotkeySpec,
+    commit_key: Option<TriggerKey>,
+    tx: Sender<HookEvent>,
+) -> Result<(), String> {
+    let _ = HOOK_CTX.set(Mutex::new(HookContext {
         spec,
+        commit_key,
         tx,
         hotkey_active: false,
     }));
