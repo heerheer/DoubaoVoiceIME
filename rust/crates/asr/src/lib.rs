@@ -1,6 +1,11 @@
+pub mod baidu;
+pub mod doubao;
+pub mod ifly;
 pub mod proto;
+pub mod qwen;
 pub mod smart;
 pub mod snappy;
+pub mod wetype;
 
 pub use proto::{
     encode_uvarint, pb_bytes, pb_parse, pb_string, pb_varint, pkcs7_pad, pkcs7_unpad, read_varint,
@@ -55,4 +60,18 @@ pub trait AsrSession: Send {
 pub trait AsrEngine: Send + Sync {
     fn kind(&self) -> AsrEngineKind;
     fn start_session(&self) -> Result<Box<dyn AsrSession>, AsrError>;
+}
+
+/// RFC 3986 percent-encoding keeping unreserved characters (`-._~`).
+pub(crate) fn percent_encode_unreserved(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{b:02X}"));
+        }
+    }
+    out
 }
