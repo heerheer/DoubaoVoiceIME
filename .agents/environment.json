@@ -1,0 +1,3 @@
+{
+  "install": "bash -e -c 'if command -v dpkg >/dev/null 2>&1 && ! dpkg -s libportaudio2 >/dev/null 2>&1; then sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libportaudio2; fi && pip install --no-input -r requirements.txt'"
+}
