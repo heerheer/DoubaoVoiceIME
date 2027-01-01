@@ -1,0 +1,12 @@
+[package]
+name = "doubao-voice-update"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+doubao-voice-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+ureq = { version = "3", features = ["json"] }
+sha2 = "0.10"
+hex = "0.4"

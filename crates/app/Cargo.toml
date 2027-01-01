@@ -11,6 +11,7 @@ path = "src/main.rs"
 doubao-voice-core = { path = "../core" }
 doubao-voice-audio = { path = "../audio" }
 doubao-voice-asr = { path = "../asr" }
+doubao-voice-update = { path = "../update" }
 doubao-voice-win-platform = { path = "../win-platform" }
 doubao-voice-ui = { path = "../ui" }
 

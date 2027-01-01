@@ -11,6 +11,7 @@ path = "src/main.rs"
 doubao-voice-asr = { path = "../asr" }
 doubao-voice-audio = { path = "../audio" }
 doubao-voice-core = { path = "../core" }
+doubao-voice-update = { path = "../update" }
 cpui = "=0.4.3"
 
 [target.'cfg(windows)'.dependencies]

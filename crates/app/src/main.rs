@@ -33,6 +33,8 @@ fn main() -> ExitCode {
     }
 
     let cfg = Config::load(Path::new("config.json"));
+    let exe_path = env::current_exe().ok();
+    doubao_voice_update::cleanup_update_artifacts(exe_path.as_deref());
     let engine_kind = args.engine.unwrap_or(cfg.asr_engine);
     println!("{APP_NAME} v{APP_RELEASE} engine={engine_kind}");
 

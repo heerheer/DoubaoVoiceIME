@@ -24,15 +24,24 @@ fn main() {
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", ico_path.display()));
     let mut res_bytes = build_res_from_ico(&ico_bytes).expect("valid assets/icon.ico");
 
+    let pkg_ver = env!("CARGO_PKG_VERSION");
+    let mut ver_parts = pkg_ver.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
+    let ver_tuple = (
+        ver_parts.next().unwrap_or(0),
+        ver_parts.next().unwrap_or(0),
+        ver_parts.next().unwrap_or(0),
+        0u16,
+    );
+    let file_ver = format!("{pkg_ver}.0");
     let ver_info = build_version_info(
-        (2, 4, 2, 0),
+        ver_tuple,
         &[
             ("ProductName", "DouNaiTypeless"),
             ("FileDescription", "豆奶语音输入"),
             ("InternalName", "DouNaiTypeless"),
             ("OriginalFilename", "DouNaiTypeless.exe"),
-            ("FileVersion", "2.4.2.0"),
-            ("ProductVersion", "2.4.2"),
+            ("FileVersion", &file_ver),
+            ("ProductVersion", pkg_ver),
         ],
     );
     write_res_entry(&mut res_bytes, RT_VERSION, VERSION_INFO_ID, &ver_info);

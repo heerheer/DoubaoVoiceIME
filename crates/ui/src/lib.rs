@@ -12,6 +12,9 @@ use doubao_voice_core::{
     normalize_app_match_key, AsrEngineKind, Config, HotwordRule, ParagraphMode, PunctuationMode,
     VoiceMode, APP_DISPLAY_NAME, APP_NAME, APP_RELEASE,
 };
+use doubao_voice_update::{
+    check_for_update, download_and_verify, launch_apply_script, ReleaseInfo, UpdateCheck,
+};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -30,6 +33,37 @@ pub enum UiTab {
     IgnoredApps,
     Hotwords,
     EngineTest,
+    Update,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateUiState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Downloading {
+        info: ReleaseInfo,
+        downloaded: u64,
+        total: u64,
+    },
+    ReadyToInstall {
+        info: ReleaseInfo,
+        new_exe: PathBuf,
+    },
+    Error(String),
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else if bytes as f64 >= KB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,6 +134,10 @@ pub struct SettingsApp {
     pub wav_path: String,
     pub bench_status: String,
     pub bench_rows: Arc<Mutex<Vec<EngineBenchRow>>>,
+    pub update_state: Arc<Mutex<UpdateUiState>>,
+    pub update_auto_checked: bool,
+    pub update_confirm_open: bool,
+    pub update_status: String,
     pub status: String,
     icon_applied: bool,
 }
@@ -134,6 +172,10 @@ impl SettingsApp {
             wav_path: String::new(),
             bench_status: String::new(),
             bench_rows: Arc::new(Mutex::new(Vec::new())),
+            update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
+            update_auto_checked: false,
+            update_confirm_open: false,
+            update_status: String::new(),
             status: String::new(),
             icon_applied: false,
         }
@@ -308,6 +350,117 @@ impl SettingsApp {
                     w.wake();
                 }
             });
+        }
+    }
+
+    pub fn start_update_check(&mut self, waker: Option<Waker>, silent: bool) {
+        if let Ok(guard) = self.update_state.lock() {
+            if matches!(
+                *guard,
+                UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+            ) {
+                return;
+            }
+        }
+        if let Ok(mut guard) = self.update_state.lock() {
+            *guard = UpdateUiState::Checking;
+        }
+        self.update_status.clear();
+        self.update_confirm_open = false;
+
+        let state_ref = Arc::clone(&self.update_state);
+        thread::spawn(move || {
+            let outcome = check_for_update(APP_RELEASE);
+            if let Ok(mut guard) = state_ref.lock() {
+                match outcome {
+                    Ok(UpdateCheck::UpToDate { .. }) => *guard = UpdateUiState::UpToDate,
+                    Ok(UpdateCheck::Available { latest, .. }) => {
+                        *guard = UpdateUiState::Available(latest);
+                    }
+                    Err(err) => {
+                        if silent {
+                            *guard = UpdateUiState::Idle;
+                        } else {
+                            *guard = UpdateUiState::Error(err);
+                        }
+                    }
+                }
+            }
+            if let Some(w) = &waker {
+                w.wake();
+            }
+        });
+    }
+
+    pub fn start_update_download(&mut self, info: ReleaseInfo, waker: Option<Waker>) {
+        if let Ok(mut guard) = self.update_state.lock() {
+            *guard = UpdateUiState::Downloading {
+                info: info.clone(),
+                downloaded: 0,
+                total: info.size,
+            };
+        }
+        self.update_status.clear();
+        self.update_confirm_open = false;
+
+        let state_ref = Arc::clone(&self.update_state);
+        let progress_info = info.clone();
+        thread::spawn(move || {
+            let mut last_percent: u64 = 101;
+            let outcome = download_and_verify(&info, |downloaded, total| {
+                let pct = if total > 0 {
+                    downloaded.saturating_mul(100) / total
+                } else {
+                    0
+                };
+                if pct != last_percent || downloaded == total {
+                    last_percent = pct;
+                    if let Ok(mut guard) = state_ref.lock() {
+                        *guard = UpdateUiState::Downloading {
+                            info: progress_info.clone(),
+                            downloaded,
+                            total,
+                        };
+                    }
+                    if let Some(w) = &waker {
+                        w.wake();
+                    }
+                }
+            });
+
+            if let Ok(mut guard) = state_ref.lock() {
+                match outcome {
+                    Ok(new_exe) => {
+                        *guard = UpdateUiState::ReadyToInstall { info, new_exe };
+                    }
+                    Err(err) => {
+                        *guard = UpdateUiState::Error(err);
+                    }
+                }
+            }
+            if let Some(w) = &waker {
+                w.wake();
+            }
+        });
+    }
+
+    fn apply_downloaded_update(&mut self, new_exe: &PathBuf) -> bool {
+        let current_exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                self.update_status = format!("无法获取当前程序路径: {err}");
+                return false;
+            }
+        };
+        match launch_apply_script(&current_exe, new_exe) {
+            Ok(_) => {
+                self.update_status = "正在退出并安装更新…".to_string();
+                true
+            }
+            Err(err) => {
+                self.update_status = err;
+                false
+            }
         }
     }
 
@@ -652,6 +805,160 @@ impl SettingsApp {
             self.start_engine_benchmark(Some(ui.waker()));
         }
     }
+
+    fn render_update_tab(&mut self, ui: &mut Ui<'_>) {
+        if !self.update_auto_checked {
+            self.update_auto_checked = true;
+            self.start_update_check(Some(ui.waker()), true);
+        }
+
+        let snapshot = self
+            .update_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(UpdateUiState::Idle);
+        let busy = matches!(
+            snapshot,
+            UpdateUiState::Checking | UpdateUiState::Downloading { .. }
+        );
+
+        let mut do_check = false;
+        let mut do_download: Option<ReleaseInfo> = None;
+        let mut do_open_confirm = false;
+        let mut do_cancel_confirm = false;
+        let mut do_apply: Option<PathBuf> = None;
+
+        ui.column().w_fill().p(24).gap(24).children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.heading("检查更新");
+                    ui.spacer();
+                    if ui.button("检查更新").disabled(busy).clicked() {
+                        do_check = true;
+                    }
+                });
+                ui.separator();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text(format!("当前版本：v{APP_RELEASE}"));
+                });
+                match &snapshot {
+                    UpdateUiState::Idle => {
+                        ui.text("点击「检查更新」获取最新版本。").muted();
+                    }
+                    UpdateUiState::Checking => {
+                        ui.text("正在检查更新…").muted();
+                    }
+                    UpdateUiState::UpToDate => {
+                        ui.text("当前已是最新版本。").muted();
+                    }
+                    UpdateUiState::Error(err) => {
+                        ui.alert(err);
+                    }
+                    UpdateUiState::Available(info) => {
+                        ui.card().w_fill().gap(10).p(16).children(|ui| {
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.heading(format!("发现新版本 {}", info.tag_name));
+                                ui.spacer();
+                                if info.size > 0 {
+                                    ui.text(format_bytes(info.size)).muted();
+                                }
+                            });
+                            if !info.body.trim().is_empty() {
+                                ui.text(info.body.trim()).w_fill();
+                            }
+                            if !info.html_url.is_empty() {
+                                ui.text(&info.html_url).muted().w_fill().truncate();
+                            }
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.spacer();
+                                if ui.button("下载并安装更新").primary().clicked() {
+                                    do_download = Some(info.clone());
+                                }
+                            });
+                        });
+                    }
+                    UpdateUiState::Downloading {
+                        info,
+                        downloaded,
+                        total,
+                    } => {
+                        let fraction = if *total > 0 {
+                            Some((*downloaded as f64 / *total as f64).clamp(0.0, 1.0))
+                        } else {
+                            None
+                        };
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            ui.text(format!("正在下载 {}…", info.tag_name));
+                            ui.progress(fraction);
+                            let label = if *total > 0 {
+                                let pct = downloaded.saturating_mul(100) / *total;
+                                format!(
+                                    "{} / {} ({pct}%)",
+                                    format_bytes(*downloaded),
+                                    format_bytes(*total)
+                                )
+                            } else {
+                                format!("已下载 {}", format_bytes(*downloaded))
+                            };
+                            ui.text(label).muted();
+                        });
+                    }
+                    UpdateUiState::ReadyToInstall { info, new_exe } => {
+                        ui.card().w_fill().gap(10).p(16).children(|ui| {
+                            ui.heading(format!("{} 已下载并通过校验", info.tag_name));
+                            if self.update_confirm_open {
+                                ui.text(format!(
+                                    "将退出程序并更新到 {}。若正在录音或识别，未完成状态将丢失。立即重启？",
+                                    info.tag_name
+                                ))
+                                .w_fill();
+                                ui.row().w_fill().gap(8).children(|ui| {
+                                    ui.spacer();
+                                    if ui.button("稍后").ghost().clicked() {
+                                        do_cancel_confirm = true;
+                                    }
+                                    if ui.button("立即更新并重启").primary().clicked() {
+                                        do_apply = Some(new_exe.clone());
+                                    }
+                                });
+                            } else {
+                                ui.text("点击下方按钮后将退出主程序与设置窗口，替换完成后自动重启。")
+                                    .muted()
+                                    .w_fill();
+                                ui.row().w_fill().gap(8).children(|ui| {
+                                    ui.spacer();
+                                    if ui.button("安装并重启").primary().clicked() {
+                                        do_open_confirm = true;
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+                if !self.update_status.is_empty() {
+                    ui.text(&self.update_status).muted();
+                }
+            });
+        });
+
+        if do_check {
+            self.start_update_check(Some(ui.waker()), false);
+        }
+        if let Some(info) = do_download {
+            self.start_update_download(info, Some(ui.waker()));
+        }
+        if do_open_confirm {
+            self.update_confirm_open = true;
+        }
+        if do_cancel_confirm {
+            self.update_confirm_open = false;
+        }
+        if let Some(new_exe) = do_apply {
+            if self.apply_downloaded_update(&new_exe) {
+                ui.close_window();
+            }
+        }
+    }
 }
 
 impl App for SettingsApp {
@@ -663,6 +970,7 @@ impl App for SettingsApp {
                 ui.sidebar_item(&mut self.tab, UiTab::IgnoredApps, "忽略应用");
                 ui.sidebar_item(&mut self.tab, UiTab::Hotwords, "热词替换");
                 ui.sidebar_item(&mut self.tab, UiTab::EngineTest, "引擎测试");
+                ui.sidebar_item(&mut self.tab, UiTab::Update, "更新");
             });
             ui.vertical_separator();
             ui.column().w_fill().h_fill().children(|ui| {
@@ -671,6 +979,7 @@ impl App for SettingsApp {
                     UiTab::IgnoredApps => self.render_ignored_apps_tab(ui),
                     UiTab::Hotwords => self.render_hotwords_tab(ui),
                     UiTab::EngineTest => self.render_engine_test_tab(ui),
+                    UiTab::Update => self.render_update_tab(ui),
                 });
                 ui.separator();
                 ui.row().w_fill().p(12).gap(8).children(|ui| {
@@ -722,6 +1031,7 @@ mod tests {
                 UiTab::IgnoredApps,
                 UiTab::Hotwords,
                 UiTab::EngineTest,
+                UiTab::Update,
             ] {
                 app.tab = tab;
                 ctx.frame(&mut target, &mut app);

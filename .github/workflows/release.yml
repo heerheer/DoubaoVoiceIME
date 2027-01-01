@@ -1,0 +1,54 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify tag matches Cargo.toml workspace version
+        shell: pwsh
+        run: |
+          $cargo = Get-Content -Raw Cargo.toml
+          if ($cargo -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            Write-Error "Failed to read [workspace.package] version from Cargo.toml"
+            exit 1
+          }
+          $expectedTag = "v$($Matches[1])"
+          $actualTag = "${{ github.ref_name }}"
+          if ($actualTag -ne $expectedTag) {
+            Write-Error "Tag mismatch: tag is '$actualTag', expected '$expectedTag' (from Cargo.toml)"
+            exit 1
+          }
+          Write-Host "Version check passed: $actualTag"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: cargo test --workspace
+      - run: cargo build --workspace --release
+
+      - name: Stage release assets and checksums
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-bundle | Out-Null
+          $exe = "release-bundle/DouNaiTypeless.exe"
+          Copy-Item target/release/DouNaiTypeless.exe $exe
+          $hash = (Get-FileHash -Path $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  DouNaiTypeless.exe" | Set-Content -Path release-bundle/SHA256SUMS.txt -Encoding ascii -NoNewline
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-bundle/DouNaiTypeless.exe
+            release-bundle/SHA256SUMS.txt
+          generate_release_notes: true
+          draft: false
+          prerelease: false

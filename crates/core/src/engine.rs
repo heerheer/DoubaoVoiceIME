@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 pub const APP_NAME: &str = "DouNaiTypeless";
 pub const APP_DISPLAY_NAME: &str = "豆奶语音输入";
-pub const APP_RELEASE: &str = "2.4.2";
+pub const APP_RELEASE: &str = env!("CARGO_PKG_VERSION");
 pub const PROJECT_URL: &str = "https://github.com/yc-2018/DoubaoVoiceIME";
 pub const DEFAULT_HOTKEY: &str = "RALT";
 pub const DEFAULT_COMMIT_KEY: &str = "SPACE";
