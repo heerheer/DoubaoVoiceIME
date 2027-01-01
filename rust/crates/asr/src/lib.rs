@@ -62,6 +62,14 @@ pub trait AsrEngine: Send + Sync {
     fn start_session(&self) -> Result<Box<dyn AsrSession>, AsrError>;
 }
 
+/// Creates a live ASR engine instance for the requested kind.
+pub fn create_engine(kind: AsrEngineKind) -> Result<Box<dyn AsrEngine>, AsrError> {
+    match kind {
+        AsrEngineKind::Ifly => Ok(Box::new(ifly::IflyEngine::new())),
+        other => Err(AsrError::NotImplemented(other)),
+    }
+}
+
 /// RFC 3986 percent-encoding keeping unreserved characters (`-._~`).
 pub(crate) fn percent_encode_unreserved(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);

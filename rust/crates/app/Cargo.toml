@@ -6,4 +6,5 @@ edition.workspace = true
 [dependencies]
 doubao-voice-core = { path = "../core" }
 doubao-voice-audio = { path = "../audio" }
+doubao-voice-asr = { path = "../asr" }
 doubao-voice-win-platform = { path = "../win-platform" }

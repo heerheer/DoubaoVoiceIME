@@ -17,3 +17,6 @@ cbc = { version = "0.1", features = ["alloc"] }
 flate2 = "1"
 crc32fast = "1"
 hex = "0.4"
+httpdate = "1"
+ureq = { version = "3", features = ["json"] }
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }

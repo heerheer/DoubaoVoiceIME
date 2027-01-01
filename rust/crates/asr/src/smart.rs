@@ -65,6 +65,26 @@ pub fn parse_smart_response(raw_json: &str) -> Result<SmartOutcome, AsrError> {
     }
 }
 
+/// Calls Doubao's smart text organization HTTP endpoint synchronously.
+pub fn organize(text: &str, timeout_secs: u64) -> Result<SmartOutcome, AsrError> {
+    let body = serde_json::to_string(&SmartRequest::new(text))
+        .map_err(|e| AsrError::Protocol(e.to_string()))?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(timeout_secs)))
+        .build()
+        .into();
+    let mut resp = agent
+        .post(SMART_ORGANIZE_URL)
+        .header("Content-Type", "application/json")
+        .send(body)
+        .map_err(|e| AsrError::Network(e.to_string()))?;
+    let raw = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| AsrError::Network(e.to_string()))?;
+    parse_smart_response(&raw)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

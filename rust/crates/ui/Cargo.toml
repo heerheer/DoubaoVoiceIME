@@ -1,0 +1,8 @@
+[package]
+name = "doubao-voice-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+doubao-voice-core = { path = "../core" }
+cpui = "=0.4.3"

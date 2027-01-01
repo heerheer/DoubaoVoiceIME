@@ -5,6 +5,7 @@ members = [
     "crates/audio",
     "crates/asr",
     "crates/win-platform",
+    "crates/ui",
     "crates/app",
 ]
 
