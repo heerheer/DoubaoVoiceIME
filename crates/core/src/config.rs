@@ -55,6 +55,7 @@ pub struct Config {
     pub paragraph_mode: ParagraphMode,
     pub short_punct_chars: usize,
     pub show_overlay: bool,
+    pub live_preview: bool,
     pub done_tip: bool,
     pub media_mute: bool,
     pub smart_text: bool,
@@ -83,6 +84,7 @@ impl Default for Config {
             paragraph_mode: ParagraphMode::None,
             short_punct_chars: 0,
             show_overlay: true,
+            live_preview: true,
             done_tip: true,
             media_mute: false,
             smart_text: false,
@@ -168,6 +170,7 @@ mod tests {
         assert_eq!(cfg.paragraph_mode, ParagraphMode::None);
         assert_eq!(cfg.short_punct_chars, 0);
         assert!(cfg.show_overlay);
+        assert!(cfg.live_preview);
         assert!(cfg.done_tip);
         assert!(!cfg.media_mute);
         assert!(!cfg.smart_text);
@@ -182,13 +185,16 @@ mod tests {
         let cfg: Config = serde_json::from_str(raw).unwrap();
         assert_eq!(cfg.asr_engine, AsrEngineKind::Wetype);
         assert_eq!(cfg.hotkey, "RALT");
+        assert!(cfg.live_preview);
         assert!(!cfg.allow_both_alt);
         assert!(cfg.ignored_apps.is_empty());
         assert_eq!(cfg.extra.get("custom_flag").unwrap(), &serde_json::json!(42));
 
-        let raw_new = r#"{"allow_both_alt": true, "ignored_apps": ["Feishu.exe", "Lark"]}"#;
+        let raw_new =
+            r#"{"allow_both_alt": true, "live_preview": false, "ignored_apps": ["Feishu.exe", "Lark"]}"#;
         let cfg_new: Config = serde_json::from_str(raw_new).unwrap();
         assert!(cfg_new.allow_both_alt);
+        assert!(!cfg_new.live_preview);
         assert_eq!(cfg_new.ignored_apps, vec!["Feishu.exe", "Lark"]);
     }
 

@@ -1,19 +1,24 @@
 use doubao_voice_asr::{smart, AsrError, AsrSession, SmartOutcome};
 use doubao_voice_audio::AudioSink;
 use doubao_voice_core::{apply_hotwords, format_text, load_hotwords, Config};
+use doubao_voice_ui::OverlayController;
 use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    mpsc::{self, Sender},
+    mpsc::{self, RecvTimeoutError, Sender},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const PREVIEW_POLL_INTERVAL: Duration = Duration::from_millis(60);
 
 /// Non-blocking audio sink that queues PCM chunks over an `mpsc` channel to a
 /// dedicated feeder thread driving an active `AsrSession`.
 pub struct SessionAudioSink {
     tx: Mutex<Option<Sender<Vec<u8>>>>,
     cancelled: Arc<AtomicBool>,
+    latest_preview: Arc<Mutex<String>>,
 }
 
 impl AudioSink for SessionAudioSink {
@@ -37,18 +42,70 @@ pub struct SessionHandle {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl SessionAudioSink {
-    pub fn start(mut session: Box<dyn AsrSession>) -> (Arc<Self>, SessionHandle) {
+    pub fn start(session: Box<dyn AsrSession>) -> (Arc<Self>, SessionHandle) {
+        Self::start_with_overlay(session, None, false)
+    }
+
+    pub fn start_with_overlay(
+        mut session: Box<dyn AsrSession>,
+        overlay: Option<OverlayController>,
+        show_preview: bool,
+    ) -> (Arc<Self>, SessionHandle) {
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let latest_preview = Arc::new(Mutex::new(String::new()));
         let cancel_flag = Arc::clone(&cancelled);
+        let latest_ref = Arc::clone(&latest_preview);
 
         let worker = thread::spawn(move || {
-            for chunk in rx {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    session.cancel();
-                    return Err(AsrError::EmptyResult);
+            let mut last_poll: Option<Instant> = None;
+            let mut last_preview = String::new();
+
+            let mut poll_preview = |sess: &dyn AsrSession, force: bool| {
+                let now = Instant::now();
+                if !force {
+                    if let Some(prev) = last_poll {
+                        if now.saturating_duration_since(prev) < PREVIEW_POLL_INTERVAL {
+                            return;
+                        }
+                    }
                 }
-                let _ = session.push_pcm(&chunk);
+                last_poll = Some(now);
+                if let Some(text) = sess.interim_text() {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() && trimmed != last_preview {
+                        last_preview = trimmed.to_string();
+                        if let Ok(mut g) = latest_ref.lock() {
+                            *g = last_preview.clone();
+                        }
+                        if show_preview {
+                            if let Some(ov) = overlay.as_ref() {
+                                ov.set_preview(last_preview.clone());
+                            }
+                        }
+                    }
+                }
+            };
+
+            loop {
+                match rx.recv_timeout(PREVIEW_POLL_INTERVAL) {
+                    Ok(chunk) => {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            session.cancel();
+                            return Err(AsrError::EmptyResult);
+                        }
+                        let _ = session.push_pcm(&chunk);
+                        poll_preview(&*session, false);
+                    }
+                    Err(RecvTimeoutError::Timeout) => {
+                        if cancel_flag.load(Ordering::Relaxed) {
+                            session.cancel();
+                            return Err(AsrError::EmptyResult);
+                        }
+                        poll_preview(&*session, true);
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
             if cancel_flag.load(Ordering::Relaxed) {
                 session.cancel();
@@ -61,6 +118,7 @@ impl SessionAudioSink {
         let sink = Arc::new(Self {
             tx: Mutex::new(Some(tx)),
             cancelled,
+            latest_preview,
         });
         let handle = SessionHandle {
             sink: Arc::clone(&sink),
@@ -72,6 +130,17 @@ impl SessionAudioSink {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 impl SessionHandle {
+    pub fn latest_preview(&self) -> Option<String> {
+        self.sink.latest_preview.lock().ok().and_then(|g| {
+            let trimmed = g.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+    }
+
     pub fn finish(mut self) -> Result<String, AsrError> {
         if let Ok(mut guard) = self.sink.tx.lock() {
             guard.take();
@@ -229,6 +298,84 @@ mod win {
         }
     }
 
+    fn finalize_and_inject(
+        raw: &str,
+        args: &CliArgs,
+        cfg: &Config,
+        hotwords_path: &Path,
+        log_dir: &Path,
+        overlay: Option<&OverlayController>,
+    ) {
+        let ov_polish = overlay.cloned();
+        let show_ov = cfg.show_overlay;
+        let text = postprocess_text_with_stage(raw, cfg, hotwords_path, || {
+            if show_ov {
+                if let Some(ov) = ov_polish.as_ref() {
+                    ov.set_processing(true);
+                }
+            }
+        });
+        if text.trim().is_empty() {
+            if cfg.show_overlay {
+                if let Some(ov) = overlay {
+                    ov.set_error("未检测到声音");
+                }
+            }
+        } else if args.no_inject {
+            let msg = format!("result (no-inject): {text}");
+            println!("{msg}");
+            append_log(log_dir, &msg);
+            if let Some(ov) = overlay {
+                if cfg.show_overlay && cfg.done_tip {
+                    ov.set_done(Some("已识别".to_string()));
+                } else {
+                    ov.hide();
+                }
+            }
+        } else {
+            let ok = win32::inject_text(args.inject, &text, cfg.clipboard_backup);
+            let msg = format!("inject ok={ok} len={}", text.chars().count());
+            append_log(log_dir, &msg);
+            if args.verbose {
+                println!("{msg} text={text}");
+            }
+            if let Some(ov) = overlay {
+                if cfg.show_overlay && cfg.done_tip {
+                    ov.set_done(Some(if ok { "已输入" } else { "已复制" }.to_string()));
+                } else {
+                    ov.hide();
+                }
+            }
+        }
+    }
+
+    fn spawn_commit_preview_and_inject(
+        preview: String,
+        args: &CliArgs,
+        cfg: &Config,
+        hotwords_path: &Path,
+        log_dir: &Path,
+        overlay: Option<&OverlayController>,
+        tx: &mpsc::Sender<DaemonEvent>,
+    ) {
+        if let Some(ov) = overlay {
+            if cfg.show_overlay {
+                ov.set_processing(cfg.smart_text);
+            }
+        }
+        let args = args.clone();
+        let cfg = cfg.clone();
+        let hotwords_path = hotwords_path.to_path_buf();
+        let log_dir = log_dir.to_path_buf();
+        let overlay = overlay.cloned();
+        let done_tx = tx.clone();
+
+        thread::spawn(move || {
+            finalize_and_inject(&preview, &args, &cfg, &hotwords_path, &log_dir, overlay.as_ref());
+            let _ = done_tx.send(DaemonEvent::RecognizeFinished);
+        });
+    }
+
     fn spawn_finish_and_inject(
         handle: SessionHandle,
         args: &CliArgs,
@@ -253,49 +400,14 @@ mod win {
         thread::spawn(move || {
             match handle.finish() {
                 Ok(raw) => {
-                    let ov_polish = overlay.clone();
-                    let show_ov = cfg.show_overlay;
-                    let text = postprocess_text_with_stage(&raw, &cfg, &hotwords_path, || {
-                        if show_ov {
-                            if let Some(ov) = ov_polish.as_ref() {
-                                ov.set_processing(true);
-                            }
-                        }
-                    });
-                    if text.trim().is_empty() {
-                        if cfg.show_overlay {
-                            if let Some(ov) = overlay.as_ref() {
-                                ov.set_error("未检测到声音");
-                            }
-                        }
-                    } else if args.no_inject {
-                        let msg = format!("result (no-inject): {text}");
-                        println!("{msg}");
-                        append_log(&log_dir, &msg);
-                        if let Some(ov) = overlay.as_ref() {
-                            if cfg.show_overlay && cfg.done_tip {
-                                ov.set_done(Some("已识别".to_string()));
-                            } else {
-                                ov.hide();
-                            }
-                        }
-                    } else {
-                        let ok = win32::inject_text(args.inject, &text, cfg.clipboard_backup);
-                        let msg = format!("inject ok={ok} len={}", text.chars().count());
-                        append_log(&log_dir, &msg);
-                        if args.verbose {
-                            println!("{msg} text={text}");
-                        }
-                        if let Some(ov) = overlay.as_ref() {
-                            if cfg.show_overlay && cfg.done_tip {
-                                ov.set_done(Some(
-                                    if ok { "已输入" } else { "已复制" }.to_string(),
-                                ));
-                            } else {
-                                ov.hide();
-                            }
-                        }
-                    }
+                    finalize_and_inject(
+                        &raw,
+                        &args,
+                        &cfg,
+                        &hotwords_path,
+                        &log_dir,
+                        overlay.as_ref(),
+                    );
                 }
                 Err(AsrError::EmptyResult) => {
                     if cfg.show_overlay {
@@ -344,7 +456,9 @@ mod win {
                         println!("muted {muted} audio session(s)");
                     }
                 }
-                let (sink, handle) = SessionAudioSink::start(sess);
+                let show_preview = cfg.show_overlay && cfg.live_preview;
+                let (sink, handle) =
+                    SessionAudioSink::start_with_overlay(sess, overlay.cloned(), show_preview);
                 if let Some(m) = mic.as_ref() {
                     m.attach(sink);
                 }
@@ -692,15 +806,28 @@ mod win {
                         state = AppState::Recognizing {
                             partial: String::new(),
                         };
-                        spawn_finish_and_inject(
-                            handle,
-                            &args,
-                            &cfg,
-                            &hotwords_path,
-                            &log_dir,
-                            overlay.as_ref(),
-                            &tx,
-                        );
+                        if let Some(preview) = handle.latest_preview() {
+                            spawn_commit_preview_and_inject(
+                                preview,
+                                &args,
+                                &cfg,
+                                &hotwords_path,
+                                &log_dir,
+                                overlay.as_ref(),
+                                &tx,
+                            );
+                            thread::spawn(move || handle.cancel());
+                        } else {
+                            spawn_finish_and_inject(
+                                handle,
+                                &args,
+                                &cfg,
+                                &hotwords_path,
+                                &log_dir,
+                                overlay.as_ref(),
+                                &tx,
+                            );
+                        }
                     }
                 }
                 DaemonEvent::Hook(HookEvent::Cancel) => {
@@ -799,6 +926,73 @@ mod tests {
         sink.push(&[5, 6]);
         let result = handle.finish().unwrap();
         assert_eq!(result, "len=6");
+    }
+
+    struct MockInterimSession {
+        interim: Arc<Mutex<String>>,
+        cancelled: bool,
+    }
+
+    impl AsrSession for MockInterimSession {
+        fn push_pcm(&mut self, _pcm_bytes: &[u8]) -> Result<(), AsrError> {
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<String, AsrError> {
+            if self.cancelled {
+                Err(AsrError::EmptyResult)
+            } else {
+                Ok(self.interim.lock().unwrap().clone())
+            }
+        }
+
+        fn cancel(&mut self) {
+            self.cancelled = true;
+        }
+
+        fn interim_text(&self) -> Option<String> {
+            let text = self.interim.lock().unwrap().clone();
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+    }
+
+    #[test]
+    fn session_audio_sink_polls_and_updates_preview_with_dedup() {
+        let interim = Arc::new(Mutex::new(String::new()));
+        let mock = Box::new(MockInterimSession {
+            interim: Arc::clone(&interim),
+            cancelled: false,
+        });
+        let overlay = OverlayController::new(Arc::new(doubao_voice_audio::PeakMeter::new()));
+        overlay.set_recording(None);
+
+        let (sink, handle) =
+            SessionAudioSink::start_with_overlay(mock, Some(overlay.clone()), true);
+        assert_eq!(handle.latest_preview(), None);
+
+        *interim.lock().unwrap() = "  你好  ".to_string();
+        sink.push(&[1, 2]);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(handle.latest_preview().as_deref(), Some("你好"));
+        assert_eq!(overlay.preview(), "你好");
+
+        // Duplicate text stays unchanged and does not clear preview on empty interim.
+        *interim.lock().unwrap() = "   ".to_string();
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(handle.latest_preview().as_deref(), Some("你好"));
+        assert_eq!(overlay.preview(), "你好");
+
+        *interim.lock().unwrap() = "你好世界".to_string();
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(handle.latest_preview().as_deref(), Some("你好世界"));
+        assert_eq!(overlay.preview(), "你好世界");
+
+        handle.cancel();
     }
 
     #[test]

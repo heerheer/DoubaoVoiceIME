@@ -607,6 +607,11 @@ impl AsrSession for BaiduSession {
             let _ = handle.join();
         }
     }
+
+    fn interim_text(&self) -> Option<String> {
+        let guard = self.state.0.lock().ok()?;
+        crate::non_empty_trimmed(&guard.text)
+    }
 }
 
 impl Drop for BaiduSession {

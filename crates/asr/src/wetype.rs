@@ -778,6 +778,12 @@ impl AsrSession for WeChatSession {
             let _ = handle.join();
         }
     }
+
+    fn interim_text(&self) -> Option<String> {
+        let guard = self.state.lock().ok()?;
+        crate::non_empty_trimmed(&guard.polished)
+            .or_else(|| crate::non_empty_trimmed(&guard.text))
+    }
 }
 
 impl Drop for WeChatSession {

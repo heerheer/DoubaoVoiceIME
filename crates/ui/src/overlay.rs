@@ -7,7 +7,7 @@ use std::f32::consts::{PI, TAU};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-pub const OVERLAY_CANVAS_W: f32 = 280.0;
+pub const OVERLAY_CANVAS_W: f32 = 560.0;
 pub const OVERLAY_CANVAS_H: f32 = 76.0;
 
 const CAPSULE_H: f32 = 32.0;
@@ -15,6 +15,10 @@ const DONE_HOLD_MS: u64 = 650;
 const ERROR_HOLD_MS: u64 = 1_350;
 const BAR_COUNT: usize = 5;
 const BAR_WEIGHTS: [f32; BAR_COUNT] = [0.52, 0.84, 1.0, 0.80, 0.56];
+const PREVIEW_FONT_SIZE: f32 = 12.0;
+const PREVIEW_DIV_GAP: f32 = 10.0;
+const PREVIEW_PAD_X: f32 = 16.0;
+const CANVAS_SIDE_MARGIN: f32 = 12.0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayPhase {
@@ -25,8 +29,58 @@ pub enum OverlayPhase {
     Error { reason: String },
 }
 
+/// Collapses `\r`/`\n` and consecutive whitespace into single spaces and trims ends.
+pub fn normalize_preview_line(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Returns `text` unchanged when it fits within `max_w`; otherwise returns the
+/// longest trailing suffix prefixed with `"…"` that fits within `max_w`.
+pub fn fit_tail_text(text: &str, max_w: f32, mut measure: impl FnMut(&str) -> f32) -> String {
+    if text.is_empty() || max_w <= 0.0 {
+        return String::new();
+    }
+    if measure(text) <= max_w {
+        return text.to_string();
+    }
+    const ELLIPSIS: &str = "…";
+    if measure(ELLIPSIS) > max_w {
+        return String::new();
+    }
+    let char_starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let mut lo = 0usize;
+    let mut hi = char_starts.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate = format!("{ELLIPSIS}{}", &text[char_starts[mid]..]);
+        if measure(&candidate) <= max_w {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    if lo >= char_starts.len() {
+        ELLIPSIS.to_string()
+    } else {
+        format!("{ELLIPSIS}{}", &text[char_starts[lo]..])
+    }
+}
+
+fn estimate_text_width(s: &str, font_size: f32) -> f32 {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii() {
+                font_size * 0.56
+            } else {
+                font_size
+            }
+        })
+        .sum()
+}
+
 struct OverlayShared {
     phase: OverlayPhase,
+    preview: String,
     entered_at: Instant,
     generation: u64,
     quit: bool,
@@ -45,6 +99,7 @@ impl OverlayController {
         Self {
             shared: Arc::new(Mutex::new(OverlayShared {
                 phase: OverlayPhase::Hidden,
+                preview: String::new(),
                 entered_at: Instant::now(),
                 generation: 0,
                 quit: false,
@@ -56,6 +111,9 @@ impl OverlayController {
 
     fn set_phase(&self, phase: OverlayPhase) {
         let waker = if let Ok(mut s) = self.shared.lock() {
+            if !matches!(phase, OverlayPhase::Processing { .. }) {
+                s.preview.clear();
+            }
             s.phase = phase;
             s.entered_at = Instant::now();
             s.generation = s.generation.wrapping_add(1);
@@ -86,6 +144,50 @@ impl OverlayController {
         });
     }
 
+    pub fn set_preview(&self, text: String) {
+        let normalized = normalize_preview_line(&text);
+        let waker = if let Ok(mut s) = self.shared.lock() {
+            if !matches!(
+                s.phase,
+                OverlayPhase::Recording { .. } | OverlayPhase::Processing { .. }
+            ) {
+                return;
+            }
+            if s.preview == normalized {
+                return;
+            }
+            s.preview = normalized;
+            s.waker.clone()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    pub fn clear_preview(&self) {
+        let waker = if let Ok(mut s) = self.shared.lock() {
+            if s.preview.is_empty() {
+                return;
+            }
+            s.preview.clear();
+            s.waker.clone()
+        } else {
+            None
+        };
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    pub fn preview(&self) -> String {
+        self.shared
+            .lock()
+            .map(|s| s.preview.clone())
+            .unwrap_or_default()
+    }
+
     pub fn hide(&self) {
         self.set_phase(OverlayPhase::Hidden);
     }
@@ -113,16 +215,21 @@ impl OverlayController {
         self.shared.lock().map(|s| s.quit).unwrap_or(false)
     }
 
-    fn snapshot_and_tick(&self, now: Instant) -> (OverlayPhase, Duration) {
+    fn snapshot_and_tick(&self, now: Instant) -> (OverlayPhase, String, Duration) {
         if let Ok(mut s) = self.shared.lock() {
             if let Some(next) = tick_auto_dismiss(&s.phase, s.entered_at, now) {
                 s.phase = next;
+                s.preview.clear();
                 s.entered_at = now;
                 s.generation = s.generation.wrapping_add(1);
             }
-            (s.phase.clone(), now.saturating_duration_since(s.entered_at))
+            (
+                s.phase.clone(),
+                s.preview.clone(),
+                now.saturating_duration_since(s.entered_at),
+            )
         } else {
-            (OverlayPhase::Hidden, Duration::ZERO)
+            (OverlayPhase::Hidden, String::new(), Duration::ZERO)
         }
     }
 }
@@ -205,11 +312,78 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum PreviewChromeKey {
+    Recording(Option<String>),
+    Processing(bool),
+}
+
+impl PreviewChromeKey {
+    fn from_phase(phase: &OverlayPhase) -> Option<Self> {
+        match phase {
+            OverlayPhase::Recording { badge } => Some(Self::Recording(badge.clone())),
+            OverlayPhase::Processing { polishing } => Some(Self::Processing(*polishing)),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PreviewCache {
+    preview: String,
+    chrome: PreviewChromeKey,
+    max_w_bits: u32,
+    scale_bits: u32,
+    fitted: String,
+    width: f32,
+    chrome_w: f32,
+}
+
+impl PreviewCache {
+    fn matches(
+        &self,
+        preview: &str,
+        chrome: &PreviewChromeKey,
+        max_w_bits: u32,
+        scale_bits: u32,
+    ) -> bool {
+        self.preview == preview
+            && self.chrome == *chrome
+            && self.max_w_bits == max_w_bits
+            && self.scale_bits == scale_bits
+    }
+}
+
+fn estimate_chrome_width(chrome: &PreviewChromeKey, scale: f32) -> f32 {
+    let prefix_w = match chrome {
+        PreviewChromeKey::Recording(badge) => {
+            let eq_w = BAR_COUNT as f32 * 2.4 + (BAR_COUNT - 1) as f32 * 3.4;
+            let badge_w = badge
+                .as_deref()
+                .map(|s| estimate_text_width(s, 11.0) + 8.0)
+                .unwrap_or(0.0);
+            14.0 + 10.0 + eq_w + badge_w
+        }
+        PreviewChromeKey::Processing(polishing) => {
+            let label_w = if *polishing {
+                estimate_text_width("润色", 11.5) + 8.0
+            } else {
+                0.0
+            };
+            14.0 + label_w
+        }
+    };
+    (PREVIEW_PAD_X + prefix_w + PREVIEW_DIV_GAP + 1.0 + PREVIEW_DIV_GAP + PREVIEW_PAD_X) * scale
+}
+
 /// Pure CPUI per-pixel transparent floating capsule overlay inspired by Hex/Typeless.
 pub struct OverlayApp {
     ctrl: OverlayController,
     last_visible_phase: OverlayPhase,
+    last_visible_preview: String,
+    preview_cache: Arc<Mutex<Option<PreviewCache>>>,
     bars: [f32; BAR_COUNT],
+    canvas_w: f32,
     placed_work_area: Option<Rect>,
     styled_hwnd: bool,
     cleared_when_hidden: bool,
@@ -220,7 +394,10 @@ impl OverlayApp {
         Self {
             ctrl,
             last_visible_phase: OverlayPhase::Recording { badge: None },
+            last_visible_preview: String::new(),
+            preview_cache: Arc::new(Mutex::new(None)),
             bars: [0.0; BAR_COUNT],
+            canvas_w: OVERLAY_CANVAS_W,
             placed_work_area: None,
             styled_hwnd: false,
             cleared_when_hidden: false,
@@ -259,7 +436,12 @@ impl OverlayApp {
         if self.placed_work_area == Some(area) {
             return;
         }
-        let x = area.x + (area.w - OVERLAY_CANVAS_W) / 2.0;
+        let target_w = OVERLAY_CANVAS_W.min((area.w - 32.0).max(200.0));
+        if (target_w - self.canvas_w).abs() > 0.5 {
+            self.canvas_w = target_w;
+            ui.set_window_size(target_w, OVERLAY_CANVAS_H);
+        }
+        let x = area.x + (area.w - self.canvas_w) / 2.0;
         let y = area.y + area.h - OVERLAY_CANVAS_H - 12.0;
         ui.set_window_position(x, y);
         self.placed_work_area = Some(area);
@@ -310,10 +492,11 @@ impl App for OverlayApp {
         self.position_bottom_center(ui);
 
         let now = Instant::now();
-        let (phase, phase_elapsed) = self.ctrl.snapshot_and_tick(now);
+        let (phase, preview, phase_elapsed) = self.ctrl.snapshot_and_tick(now);
         let visible = !matches!(phase, OverlayPhase::Hidden);
         if visible {
             self.last_visible_phase = phase.clone();
+            self.last_visible_preview = preview.clone();
         }
         let elapsed_s = ui.elapsed().as_secs_f32();
         let phase_s = phase_elapsed.as_secs_f32();
@@ -327,13 +510,12 @@ impl App for OverlayApp {
         } else {
             &self.last_visible_phase
         };
+        let display_preview = if visible {
+            &preview
+        } else {
+            &self.last_visible_preview
+        };
 
-        let target_w = target_width_for(display_phase);
-        let cap_w = ui.spring_with(
-            "cap_w",
-            target_w,
-            Spring::critically_damped().frequency(24.0).damping(0.92),
-        );
         let alpha = ui.animate_with(
             "cap_alpha",
             if visible { 1.0 } else { 0.0 },
@@ -348,6 +530,39 @@ impl App for OverlayApp {
             "cap_scale",
             if visible { 1.0 } else { 0.90 },
             Spring::critically_damped().frequency(24.0).damping(0.90),
+        );
+
+        let max_capsule_w = (self.canvas_w - CANVAS_SIDE_MARGIN * 2.0).max(160.0);
+        let base_w = target_width_for(display_phase);
+        let target_w = if !display_preview.is_empty() {
+            if let Some(chrome) = PreviewChromeKey::from_phase(display_phase) {
+                let max_w_bits = max_capsule_w.to_bits();
+                let scale_bits = 1.0f32.to_bits();
+                let cached_dims = self.preview_cache.lock().ok().and_then(|c| {
+                    c.as_ref()
+                        .filter(|entry| {
+                            entry.matches(display_preview, &chrome, max_w_bits, scale_bits)
+                        })
+                        .map(|entry| (entry.chrome_w, entry.width))
+                });
+                let (chrome_w, text_w) = cached_dims.unwrap_or_else(|| {
+                    let est_chrome = estimate_chrome_width(&chrome, 1.0);
+                    let est_text = estimate_text_width(display_preview, PREVIEW_FONT_SIZE)
+                        .min((max_capsule_w - est_chrome).max(0.0));
+                    (est_chrome, est_text)
+                });
+                (chrome_w + text_w).clamp(base_w, max_capsule_w)
+            } else {
+                base_w
+            }
+        } else {
+            base_w
+        };
+
+        let cap_w = ui.spring_with(
+            "cap_w",
+            target_w,
+            Spring::critically_damped().frequency(24.0).damping(0.92),
         );
 
         let fully_hidden = !visible && alpha <= 0.005;
@@ -371,13 +586,16 @@ impl App for OverlayApp {
 
         let bars = self.bars;
         let phase_draw = display_phase.clone();
+        let preview_draw = display_preview.clone();
+        let preview_cache = Arc::clone(&self.preview_cache);
+        let fallback_cw = self.canvas_w;
 
         ui.canvas(Sizing::FILL, Sizing::FILL).paint(move |p| {
             let (canvas_w, canvas_h) = p.size();
             let cw = if canvas_w > 1.0 {
                 canvas_w
             } else {
-                OVERLAY_CANVAS_W
+                fallback_cw
             };
             let ch = if canvas_h > 1.0 {
                 canvas_h
@@ -448,6 +666,83 @@ impl App for OverlayApp {
                 Color::hex(0xFFFFFF).alpha(0.13 * alpha),
             );
 
+            let max_cap_w = (cw - CANVAS_SIDE_MARGIN * 2.0).max(160.0);
+            let draw_preview = |p: &mut cpui::Painter<'_>,
+                                chrome: PreviewChromeKey,
+                                prefix_w: f32,
+                                start_x: f32| {
+                let preview_font = Font::ui(PREVIEW_FONT_SIZE * scale);
+                let chrome_w = (PREVIEW_PAD_X + PREVIEW_DIV_GAP + 1.0 + PREVIEW_DIV_GAP + PREVIEW_PAD_X)
+                    * scale
+                    + prefix_w;
+                let unscaled_chrome_w = chrome_w / scale.max(0.01);
+                let max_preview_w = (max_cap_w - unscaled_chrome_w).max(0.0);
+                let max_w_bits = max_cap_w.to_bits();
+                let scale_bits = 1.0f32.to_bits();
+
+                let (fitted, fitted_w) = {
+                    let cached = preview_cache.lock().ok().and_then(|c| {
+                        c.as_ref()
+                            .filter(|entry| {
+                                entry.matches(&preview_draw, &chrome, max_w_bits, scale_bits)
+                            })
+                            .map(|entry| (entry.fitted.clone(), entry.width))
+                    });
+                    if let Some(hit) = cached {
+                        hit
+                    } else {
+                        let base_font = Font::ui(PREVIEW_FONT_SIZE);
+                        let fitted =
+                            fit_tail_text(&preview_draw, max_preview_w, |s| p.measure(base_font, s));
+                        let width = p.measure(base_font, &fitted);
+                        if let Ok(mut slot) = preview_cache.lock() {
+                            *slot = Some(PreviewCache {
+                                preview: preview_draw.clone(),
+                                chrome,
+                                max_w_bits,
+                                scale_bits,
+                                fitted: fitted.clone(),
+                                width,
+                                chrome_w: unscaled_chrome_w,
+                            });
+                        }
+                        (fitted, width)
+                    }
+                };
+
+                let div_x = start_x + prefix_w + PREVIEW_DIV_GAP * scale;
+                let text_x = div_x + (1.0 + PREVIEW_DIV_GAP) * scale;
+                let avail_w = (rect.x + rect.w - PREVIEW_PAD_X * scale) - text_x;
+                if avail_w < 4.0 * scale {
+                    return;
+                }
+
+                p.line(
+                    (div_x, cy - 7.0 * scale),
+                    (div_x, cy + 7.0 * scale),
+                    1.0,
+                    Color::hex(0xFFFFFF).alpha(0.18 * alpha),
+                );
+
+                let scaled_fitted_w = fitted_w * scale;
+                let drawn = if scaled_fitted_w <= avail_w + 1.5 {
+                    fitted
+                } else if avail_w >= 14.0 * scale {
+                    fit_tail_text(&preview_draw, avail_w, |s| p.measure(preview_font, s))
+                } else {
+                    return;
+                };
+                if !drawn.is_empty() {
+                    let ty = cy - PREVIEW_FONT_SIZE * scale * 0.62;
+                    p.text(
+                        preview_font,
+                        (text_x, ty),
+                        &drawn,
+                        Color::hex(0xE4E4E7).alpha(alpha),
+                    );
+                }
+            };
+
             match &phase_draw {
                 OverlayPhase::Hidden => {}
                 OverlayPhase::Recording { badge } => {
@@ -462,7 +757,12 @@ impl App for OverlayApp {
                     let eq_w =
                         (BAR_COUNT as f32 * 2.4 + (BAR_COUNT - 1) as f32 * 3.4) * scale;
                     let content_w = 14.0 * scale + 10.0 * scale + eq_w + badge_w;
-                    let start_x = cx - content_w / 2.0;
+                    let has_preview = !preview_draw.is_empty();
+                    let start_x = if has_preview {
+                        rect.x + PREVIEW_PAD_X * scale
+                    } else {
+                        cx - content_w / 2.0
+                    };
 
                     let dot_cx = start_x + 7.0 * scale;
                     let halo_r = (5.8 + 2.1 * pulse) * scale;
@@ -506,6 +806,10 @@ impl App for OverlayApp {
                             Color::hex(0xA1A1AA).alpha(alpha),
                         );
                     }
+
+                    if has_preview {
+                        draw_preview(p, PreviewChromeKey::Recording(badge.clone()), content_w, start_x);
+                    }
                 }
                 OverlayPhase::Processing { polishing } => {
                     let accent = if *polishing {
@@ -520,7 +824,12 @@ impl App for OverlayApp {
                         .unwrap_or(0.0);
                     let ring_d = 14.0 * scale;
                     let content_w = ring_d + label_w;
-                    let start_x = cx - content_w / 2.0;
+                    let has_preview = !preview_draw.is_empty();
+                    let start_x = if has_preview {
+                        rect.x + PREVIEW_PAD_X * scale
+                    } else {
+                        cx - content_w / 2.0
+                    };
                     let ring_cx = start_x + ring_d / 2.0;
                     let r = 5.5 * scale;
 
@@ -542,6 +851,10 @@ impl App for OverlayApp {
                         let tx = start_x + ring_d + 8.0 * scale;
                         let ty = cy - 11.5 * scale * 0.62;
                         p.text(font, (tx, ty), lbl, accent.alpha(alpha));
+                    }
+
+                    if has_preview {
+                        draw_preview(p, PreviewChromeKey::Processing(*polishing), content_w, start_x);
                     }
                 }
                 OverlayPhase::Done { label } => {
@@ -753,5 +1066,157 @@ mod tests {
             leftover, 0,
             "overlay left {leftover} non-transparent ghost pixels after hiding"
         );
+    }
+
+    #[test]
+    fn normalizes_preview_line_whitespace() {
+        assert_eq!(normalize_preview_line("  你好\r\n  世界\t\t！ "), "你好 世界 ！");
+        assert_eq!(normalize_preview_line("   \r\n\t  "), "");
+        assert_eq!(normalize_preview_line("hello   world"), "hello world");
+    }
+
+    #[test]
+    fn fits_tail_text_for_short_and_long_inputs() {
+        let mono = |s: &str| {
+            s.chars()
+                .map(|c| if c.is_ascii() { 6.0 } else { 12.0 })
+                .sum::<f32>()
+        };
+
+        assert_eq!(fit_tail_text("", 100.0, mono), "");
+        assert_eq!(fit_tail_text("你好世界", 0.0, mono), "");
+        assert_eq!(fit_tail_text("你好", 100.0, mono), "你好");
+
+        let long_cjk = "今天天气真不错我们一起去公园散步吧";
+        let fitted_cjk = fit_tail_text(long_cjk, 84.0, mono);
+        assert!(fitted_cjk.starts_with('…'));
+        assert!(mono(&fitted_cjk) <= 84.0);
+        assert!(fitted_cjk.ends_with("散步吧"));
+
+        let long_ascii = "the quick brown fox jumps over the lazy dog";
+        let fitted_ascii = fit_tail_text(long_ascii, 72.0, mono);
+        assert!(fitted_ascii.starts_with('…'));
+        assert!(mono(&fitted_ascii) <= 72.0);
+        assert!(fitted_ascii.ends_with("dog"));
+    }
+
+    #[test]
+    fn controller_preview_state_transitions() {
+        let ctrl = OverlayController::new(Arc::new(PeakMeter::new()));
+
+        // Ignored while hidden.
+        ctrl.set_preview("不应该显示".to_string());
+        assert_eq!(ctrl.preview(), "");
+
+        // Updates & normalizes & deduplicates in Recording.
+        ctrl.set_recording(None);
+        assert_eq!(ctrl.preview(), "");
+        ctrl.set_preview("  你好\n世界 ".to_string());
+        assert_eq!(ctrl.preview(), "你好 世界");
+        ctrl.set_preview("你好 世界".to_string());
+        assert_eq!(ctrl.preview(), "你好 世界");
+
+        // Preserved when moving to Processing.
+        ctrl.set_processing(false);
+        assert_eq!(ctrl.preview(), "你好 世界");
+        ctrl.set_preview("你好 世界！".to_string());
+        assert_eq!(ctrl.preview(), "你好 世界！");
+        ctrl.set_processing(true);
+        assert_eq!(ctrl.preview(), "你好 世界！");
+
+        // Cleared on Done, Error, Recording, Hide, and explicit clear_preview.
+        ctrl.set_done(Some("已输入".to_string()));
+        assert_eq!(ctrl.preview(), "");
+        ctrl.set_preview("ignored in done".to_string());
+        assert_eq!(ctrl.preview(), "");
+
+        ctrl.set_recording(None);
+        ctrl.set_preview("abc".to_string());
+        ctrl.set_error("出错");
+        assert_eq!(ctrl.preview(), "");
+
+        ctrl.set_recording(None);
+        ctrl.set_preview("xyz".to_string());
+        ctrl.set_recording(Some("免按".to_string()));
+        assert_eq!(ctrl.preview(), "");
+
+        ctrl.set_preview("keep".to_string());
+        ctrl.clear_preview();
+        assert_eq!(ctrl.preview(), "");
+
+        ctrl.set_preview("bye".to_string());
+        ctrl.hide();
+        assert_eq!(ctrl.preview(), "");
+    }
+
+    #[test]
+    fn renders_preview_text_and_clears_when_hidden() {
+        let meter = Arc::new(PeakMeter::new());
+        meter.set(0.5);
+        let ctrl = OverlayController::new(meter);
+        let mut app = OverlayApp::new(ctrl.clone());
+        let mut target =
+            cpui::Offscreen::new_transparent(OVERLAY_CANVAS_W, OVERLAY_CANVAS_H, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::dark());
+
+        ctrl.set_recording(None);
+        for _ in 0..10 {
+            ctx.frame(&mut target, &mut app);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let compact_px = target
+            .snapshot()
+            .pixels
+            .iter()
+            .filter(|&&p| (p >> 24) > 0)
+            .count();
+
+        ctrl.set_preview("你好世界".to_string());
+        for _ in 0..15 {
+            ctx.frame(&mut target, &mut app);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let short_px = target
+            .snapshot()
+            .pixels
+            .iter()
+            .filter(|&&p| (p >> 24) > 0)
+            .count();
+        assert!(
+            short_px > compact_px,
+            "short preview should widen capsule (compact={compact_px}, short={short_px})"
+        );
+
+        ctrl.set_preview(
+            "这是一段很长很长很长的实时语音识别预览文字用来测试尾部截断和胶囊宽度上限表现 abcdefghijklmnopqrstuvwxyz 1234567890"
+                .to_string(),
+        );
+        for _ in 0..20 {
+            ctx.frame(&mut target, &mut app);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let long_px = target
+            .snapshot()
+            .pixels
+            .iter()
+            .filter(|&&p| (p >> 24) > 0)
+            .count();
+        assert!(
+            long_px > short_px,
+            "long preview should expand capsule further (short={short_px}, long={long_px})"
+        );
+
+        ctrl.hide();
+        for _ in 0..25 {
+            ctx.frame(&mut target, &mut app);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        let leftover = target
+            .snapshot()
+            .pixels
+            .iter()
+            .filter(|&&p| (p >> 24) > 0)
+            .count();
+        assert_eq!(leftover, 0, "preview overlay left {leftover} ghost pixels");
     }
 }

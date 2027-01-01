@@ -827,6 +827,9 @@ impl SettingsApp {
                     #[cfg(windows)]
                     ui.switch(&mut self.autostart, "开机自启");
                     ui.switch(&mut self.config.show_overlay, "显示识别浮窗");
+                    ui.switch(&mut self.config.live_preview, "语音输入时预览文字")
+                        .disabled(!self.config.show_overlay)
+                        .tooltip("需开启「显示识别浮窗」；部分引擎为分段更新");
                     ui.switch(&mut self.config.done_tip, "输入完成提示")
                         .tooltip("浮窗关闭时，仅在出错时提示");
                     ui.switch(&mut self.config.media_mute, "录音时静音其他程序")

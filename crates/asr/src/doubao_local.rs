@@ -504,6 +504,11 @@ mod win {
                 let _ = feeder.join();
             }
         }
+
+        fn interim_text(&self) -> Option<String> {
+            let guard = self.cb_state.0.try_lock().ok()?;
+            crate::non_empty_trimmed(&guard.text)
+        }
     }
 
     impl Drop for DoubaoLocalSession {

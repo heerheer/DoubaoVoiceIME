@@ -59,6 +59,9 @@ pub trait AsrSession: Send {
     fn push_pcm(&mut self, pcm_bytes: &[u8]) -> Result<(), AsrError>;
     fn finish(&mut self) -> Result<String, AsrError>;
     fn cancel(&mut self);
+    fn interim_text(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Factory interface implemented by all local and cloud ASR engines.
@@ -76,6 +79,16 @@ pub fn create_engine(kind: AsrEngineKind) -> Result<Box<dyn AsrEngine>, AsrError
         AsrEngineKind::Baidu => Ok(Box::new(baidu::BaiduEngine::new())),
         AsrEngineKind::Wetype => Ok(Box::new(wetype::WeChatEngine::new())),
         AsrEngineKind::Doubao => Ok(Box::new(doubao_local::DoubaoLocalEngine::new())),
+    }
+}
+
+/// Returns a trimmed, owned copy when `s` contains non-whitespace characters.
+pub(crate) fn non_empty_trimmed(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
     }
 }
 
