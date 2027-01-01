@@ -1,0 +1,33 @@
+name: rust-check
+
+on:
+  push:
+    branches: [master, rust-rewrite]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+      - run: cargo build --workspace --release
+      - name: Stage Windows release bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-bundle | Out-Null
+          Copy-Item target/release/DouNaiTypeless.exe release-bundle/
+      - name: Upload Windows binary artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v7
+        with:
+          name: DouNaiTypeless-${{ github.sha }}
+          path: release-bundle/
+          if-no-files-found: error

@@ -1,6 +1,6 @@
-# 豆包语音输入（独立版）
+# 豆奶语音输入（DouNaiTypeless）
 
-把豆包输入法里的语音转文字能力单独抽出来的 Windows 小工具：按住快捷键说话，松开后文字直接输入到当前光标处，不用切换输入法；也可以切换成按一次开始、再按一次结束的免按模式，或点一下悬浮按钮直接说话。除豆包本地 SDK 外，还用纯 Python 重写了豆包云端 API、千问、微信输入法、百度输入法和讯飞的云端识别协议，六种引擎可在设置中切换。
+把豆包输入法里的语音转文字能力单独抽出来的 Windows 小工具：按住快捷键说话，松开后文字直接输入到当前光标处，不用切换输入法；也可以切换成按一次开始、再按一次结束的免按模式，或点一下悬浮按钮直接说话。本项目使用 Rust 重写实现，除豆包本地 SDK 外，还直接实现了豆包云端 API、千问、微信输入法、百度输入法和讯飞的云端识别协议，六种引擎可在设置中切换。
 
 ## 功能
 
@@ -9,7 +9,8 @@
 - 长按说话、松开输入；聆听或识别中按「立即输入键」（默认空格，可改成回车、字母、数字或 F1–F12）立即用当前结果输入，不必等最终识别也无须和聊天框的回车发送撞键；`Esc` 取消；轻点一下会自动忽略，不会上传识别；也支持免按模式（按一次开始，再按热键、任意键或鼠标键结束）
 - 实时转录浮层，边说边看；圆角半透明样式，聆听时音波随音量实时跳动
 - 悬浮按钮（默认关闭）：单击开始说话、再单击结束，可自由拖动、右键隐藏，不抢焦点
-- 默认快捷键 `右 Alt`，可改成组合键、单功能键或鼠标中键/侧键
+- 默认快捷键 `右 Alt`，可改成组合键、单功能键或鼠标中键/侧键；当快捷键为 `LALT` 或 `RALT` 时可开启「L/R ALT 支持」，左右 Alt 均可触发
+- 忽略的应用程序：可在设置窗口「忽略应用」页从运行中的应用一键选择、快捷添加（如飞书 `Feishu.exe` / `Lark.exe`）或手动输入进程名，命中前台窗口时快捷键直接交给目标程序
 - 图形设置窗口：标题显示版本号，输入方式、快捷键、麦克风、文字格式、开机自启集中配置
 - 麦克风可选自动检测或指定设备
 - 文字格式可调：标点展示、汉字与数字/英文之间是否加空格、按句末标点自动分段、短句去句末标点
@@ -57,7 +58,7 @@
 
 ## 使用
 
-1. 从 [Releases](../../releases) 下载 `DoubaoVoice.exe`
+1. 从 [Releases](../../releases) 下载 `DouNaiTypeless.exe`
 2. 双击运行，出现托盘图标即已就绪
 3. 在任意输入框里按住 `右 Alt`（或你设置的快捷键）说话，松开后自动输入；识别较慢时，在聆听或识别中按「立即输入键」（默认空格）可立即输入当前已有结果，按 `Esc` 取消本次录音
 4. 想免按说话时，在设置或托盘菜单开启悬浮按钮：单击开始录音，再单击结束；按钮可拖到屏幕任意位置，右键隐藏
@@ -74,7 +75,8 @@
 
 - **语音输入方式**：长按说话（默认）或免按模式。长按模式下可设置**最短按住**（默认 0.25 秒）：按住时间短于该值时视为误触，直接忽略，不上传也不识别；设为“不限制”则保留旧行为。免按模式按一次热键开始录音，再按同一热键、任意字母/数字键或鼠标键结束（立即输入键例外，按下它直接用当前结果输入）；单按 Ctrl/Alt/Shift 不会结束；录音中按 `Esc` 取消。**立即输入键**（默认空格）：聆听或识别中按下它，直接用当前已有结果输入，不必等最终识别；点“更改…”可按空格、回车、Tab、字母、数字或 F1–F12 自定义，避免和聊天框的回车发送撞键（不能与语音/整理快捷键冲突）。
 - **识别引擎**：豆包（默认，使用内置 SDK）、豆包（云端 API）、千问（云端 API）、微信输入法（云端 API）、百度输入法（云端 API）、讯飞（云端 API）。切换后立即生效，下一次录音使用新引擎；云端引擎不需要登录或填任何密钥。云端引擎不提供“数字、英文”空格选项，切换到云端后该项自动置灰。点击旁边的“测试全部引擎”可打开测试窗口：按住按钮说话（也可点一下开始、再点一下结束），六个引擎同时识别同一段录音，并显示各自从停止说话到出结果的耗时，以及最快/最慢的引擎。豆包本地引擎在检测到至少 1 秒有效语音却无结果时，会立即自动更换随机设备号，并弹出右下角小提示；5 分钟内最多更换一次，冷却期内仍失败会提示重试或切换引擎；说话不足 1 秒时只提示未识别到内容，不更换设备号。
-- **快捷键**：点“更改…”后按下新组合键，必须包含 Ctrl/Alt/Shift，或使用 F1–F12；鼠标中键、侧键（后退/前进）可以单独使用，也可以搭配 Ctrl/Alt/Shift。若侧键被厂商驱动改成了键盘宏，会按键盘键识别。组合键按精确匹配：设置了 Ctrl+空格 后，多按未包含的修饰键（如 Ctrl+Shift+空格）不会触发；单修饰键（如右 Alt）在同时按着 Shift/Ctrl 时也不会触发。整理快捷键同理。
+- **快捷键**：点“更改…”后按下新组合键，必须包含 Ctrl/Alt/Shift，或使用 F1–F12；鼠标中键、侧键（后退/前进）可以单独使用，也可以搭配 Ctrl/Alt/Shift。若侧键被厂商驱动改成了键盘宏，会按键盘键识别。组合键按精确匹配：设置了 Ctrl+空格 后，多按未包含的修饰键（如 Ctrl+Shift+空格）不会触发；单修饰键（如右 Alt）在同时按着 Shift/Ctrl 时也不会触发。整理快捷键同理。当语音快捷键设置为 `LALT` 或 `RALT` 时，可在设置页开启「L/R ALT 支持」，允许左右 Alt 均可触发与松开结束。
+- **忽略的应用程序**：在设置窗口的「忽略应用」页可手动输入进程名、快捷添加飞书（`Feishu.exe`）/ Lark（`Lark.exe`），或从当前运行中的桌面窗口列表一键切换忽略状态。当被忽略应用处于前台窗口时，语音快捷键不会触发本程序，按键会直接透传给目标程序。配置保存后后台守护进程会自动热重载。
 - **麦克风**：输入设备可自动检测（系统默认）或指定，列表只包含 MME / DirectSound 设备。**麦克风预热**默认开启：空闲时保持音频流，不上传也不识别，只缓存最近约 0.15 秒用于补上开口瞬间，延迟最低；关闭后只在录音期间打开，系统麦克风指示器随之熄灭，代价是通话/蓝牙设备启动时可能多几十毫秒。电脑休眠唤醒、蓝牙耳机断连后，若音频流已失效，下次录音会自动重开设备（必要时重载 PortAudio），无需重启程序。
 - **文字格式**（下次识别时生效）：
   - 标点展示：保留所有标点 / 句末不加句号（只去掉结尾的句号，保留问号、感叹号）/ 句末不加标点 / 空格代替标点
@@ -93,7 +95,7 @@
 - **开机自启**：写入当前用户的启动项。
 - **检查更新 / 意见反馈**：设置窗口底部有两个按钮，分别打开本项目的 GitHub Releases 页面和新建 Issue 页面；点“意见反馈”会直接打开问题表单，并自动预填当前版本号，表单里版本、识别引擎、Windows 版本等为必填项，方便快速定位问题。
 
-设置保存在 exe 同目录的 `config.json`，热词规则保存在同目录的 `hotwords.txt`。`config.json` 对应字段：`voice_mode`（`hold` / `hands_free`）、`min_hold_ms`（`0` / `150` / `250` / `400`）、`hotkey`、`commit_key`（立即输入键，默认 `SPACE`，可用 `ENTER` / `TAB` / 字母 / 数字 / `F1`–`F12`）、`clipboard_backup`（`true` / `false`）、`mic_device`、`mic_mode`（`always` / `press`）、`punctuation_mode`（`keep_all` / `remove_period` / `remove_trailing` / `space_replace`）、`zh_space`、`paragraph_mode`（`none` / `blank` / `single`）、`short_punct_chars`（`0` / `6` / `8` / `12` / `20`，`0` 表示不启用短句去标点）、`show_overlay`（`true` / `false`）、`done_tip`（`true` / `false`）、`media_mute`（`true` / `false`）、`smart_text`、`smart_hotkey`（空字符串表示未设置）、`asr_engine`（`doubao` / `doubao_api` / `qwen` / `wetype` / `baidu` / `ifly`）、`float_visible`（`true` / `false`）、`float_pos`（`[x, y]` 屏幕坐标）。
+设置保存在 exe 同目录的 `config.json`，热词规则保存在同目录的 `hotwords.txt`。`config.json` 对应字段：`voice_mode`（`hold` / `hands_free`）、`min_hold_ms`（`0` / `150` / `250` / `400`）、`hotkey`、`commit_key`（立即输入键，默认 `SPACE`，可用 `ENTER` / `TAB` / 字母 / 数字 / `F1`–`F12`）、`clipboard_backup`（`true` / `false`）、`mic_device`、`mic_mode`（`always` / `press`）、`punctuation_mode`（`keep_all` / `remove_period` / `remove_trailing` / `space_replace`）、`zh_space`、`paragraph_mode`（`none` / `blank` / `single`）、`short_punct_chars`（`0` / `6` / `8` / `12` / `20`，`0` 表示不启用短句去标点）、`show_overlay`（`true` / `false`）、`done_tip`（`true` / `false`）、`media_mute`（`true` / `false`）、`smart_text`、`smart_hotkey`（空字符串表示未设置）、`asr_engine`（`doubao` / `doubao_api` / `qwen` / `wetype` / `baidu` / `ifly`）、`float_visible`（`true` / `false`）、`float_pos`（`[x, y]` 屏幕坐标）、`allow_both_alt`（`true` / `false`）、`ignored_apps`（进程名字符串数组，如 `["Feishu.exe"]`）。
 
 麦克风默认预热，Windows 的麦克风使用指示器会一直亮着。它不会在空闲时上传或识别，按下快捷键后才开始录音，并补上开口前的约 0.15 秒缓存。不需要常亮指示器时可在设置中取消“麦克风预热”，之后只在录音期间打开麦克风，松开就关闭，指示器随之熄灭；代价是每次按下要花几十毫秒打开设备（蓝牙耳麦更久），开口的第一瞬间可能漏掉一点。
 
@@ -105,14 +107,16 @@
 
 ## 构建
 
-环境：Windows x64、Python 3.11。
+环境：Rust stable toolchain（仓库根目录 `rust-toolchain.toml` 自动指定，包含 `rustfmt` 与 `clippy`）；Windows 构建需 MSVC 工具链（Visual Studio 2022 / Build Tools）。
 
-```bat
-pip install -r requirements.txt
-python -m PyInstaller --noconfirm --clean DoubaoVoice_new.spec
+```bash
+cargo test --workspace
+cargo build --workspace --release
 ```
 
-产物为 `dist\DoubaoVoice.exe`。`app/dll` 内的两个豆包语音 DLL 随 exe 一起打包，供豆包本地引擎使用；`app/opus.dll`（libopus 1.6.1）供豆包云端、微信、百度三个云端引擎做 Opus 编码，许可信息见 `THIRD_PARTY_NOTICES.md`。推送 `v*` 标签时 GitHub Actions 会构建并发布 Release。
+产物为 `target\release\DouNaiTypeless.exe`。运行时依赖 `assets\opus.dll`（libopus 1.6.1，供豆包云端、微信、百度三个云端引擎做 Opus 编码，许可信息见 `THIRD_PARTY_NOTICES.md`）与 `assets\dll\` 内的两个豆包语音 DLL（`audioeffect-mt.dll`、`sscronet.dll`，供豆包本地引擎使用）。
+
+GitHub Actions（`.github/workflows/rust-check.yml`）会在 `ubuntu-latest` 和 `windows-latest` 上运行测试与 release 构建，Windows 端产物打包为 `release-bundle/`（含 `DouNaiTypeless.exe`、`opus.dll`、`dll/audioeffect-mt.dll`、`dll/sscronet.dll`）。
 
 ## 命令行参数
 
@@ -135,49 +139,48 @@ python -m PyInstaller --noconfirm --clean DoubaoVoice_new.spec
 
 ```bat
 :: 测试识别：不碰麦克风、不注入，结果看日志
-.\DoubaoVoice.exe --once --wav "D:\doubao_work\asr16k.wav" --no-inject --no-ui --no-tray --verbose
+.\DouNaiTypeless.exe --once --wav "D:\doubao_work\asr16k.wav" --no-inject --no-ui --no-tray --verbose
 
 :: 用云端引擎测试识别（doubao_api / qwen / wetype / baidu / ifly）
-.\DoubaoVoice.exe --once --wav "D:\doubao_work\asr16k.wav" --engine doubao_api --no-inject --no-ui --no-tray --verbose
-.\DoubaoVoice.exe --once --wav "D:\doubao_work\asr16k.wav" --engine baidu --no-inject --no-ui --no-tray --verbose
+.\DouNaiTypeless.exe --once --wav "D:\doubao_work\asr16k.wav" --engine doubao_api --no-inject --no-ui --no-tray --verbose
+.\DouNaiTypeless.exe --once --wav "D:\doubao_work\asr16k.wav" --engine baidu --no-inject --no-ui --no-tray --verbose
 
 :: 指定第 2 个麦克风
-.\DoubaoVoice.exe --device 2
+.\DouNaiTypeless.exe --device 2
 
 :: 强制所有窗口都用剪贴板粘贴（默认 auto 只会对微信 4.x 自动粘贴）
-.\DoubaoVoice.exe --inject paste
+.\DouNaiTypeless.exe --inject paste
 
 :: 只识别不输入，悬浮窗显示识别结果
-.\DoubaoVoice.exe --no-inject
+.\DouNaiTypeless.exe --no-inject
 ```
 
 补充说明：
 
-- 设备编号可以用 `python -c "import sounddevice as sd; print(sd.query_devices())"` 查看，输出每行开头的数字就是编号；启动后日志也会打印实际使用的设备名。
 - 带 `--wav` 的测试会跳过单实例检查，正常程序开着也能同时运行。
 - 注入失败时（无论哪种注入方式）文字默认会自动复制到剪贴板，不会丢；关闭设置里的“输入失败时自动复制到剪贴板”后不再写入剪贴板。
 - 微信 4.x（`Weixin.exe`）的聊天输入框是 Qt 自绘控件，一次性逐字注入可能少几个字且无法读回校验；默认 `auto` 会对 Qt 窗口改用剪贴板粘贴，粘贴后恢复原来的剪贴板文字（原剪贴板是图片等非文字内容时仍逐字输入）。
 - 开机自启固定以无参数方式启动。想固定使用某个参数，需要在 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 里手动给命令追加参数，或做一个带参数的快捷方式。
-- PowerShell 启动 GUI 程序不会等待结束；需要等待时可使用 `Start-Process -FilePath .\DoubaoVoice.exe -ArgumentList '...' -Wait`，Git Bash 中直接运行会等待。
+- PowerShell 启动 GUI 程序不会等待结束；需要等待时可使用 `Start-Process -FilePath .\DouNaiTypeless.exe -ArgumentList '...' -Wait`，Git Bash 中直接运行会等待。
 
 ## 目录结构
 
 ```
-app/voice_ime.py        主程序（键盘/鼠标钩子、录音、ASR、文字注入、设置窗口、托盘、开机自启）
-app/api_common.py       云端引擎公共件（protobuf、snappy、AES、WebSocket、HTTP、Opus 封装）
-app/api_doubao.py       豆包云端识别
-app/api_qwen.py         千问云端识别
-app/api_wetype.py       微信输入法云端识别
-app/api_baidu.py        百度输入法云端识别
-app/api_ifly.py         讯飞云端识别
-app/api_smart.py        豆包文字整理接口
-app/media_mute.py       录音时静音其他程序（WASAPI 会话级）
-app/opus.dll            云端引擎用 Opus 编码器（libopus，BSD）
-app/dll/                豆包 SAMI Core SDK
-app/icon.ico            程序与托盘图标
-app/float.ico           悬浮按钮图标
-DoubaoVoice_new.spec    PyInstaller 打包配置
-tools/                  逆向分析辅助脚本
+Cargo.toml              Rust workspace 配置
+Cargo.lock              依赖锁定文件
+rust-toolchain.toml     项目级 Rust 工具链配置（stable + rustfmt + clippy）
+crates/core/            config.json 读写、hotwords.txt 解析与替换、文本格式化、引擎定义、按天轮转日志
+crates/audio/           16 kHz 单声道 PCM 常量、PreRollBuffer、PeakMeter、WavPcm16、AudioFanout、cpal 实时采集
+crates/asr/             统一 AsrEngine/AsrSession 接口、6 种引擎（豆包本地 DLL/豆包云端/千问/微信/百度/讯飞）、smart 文字整理、Opus FFI、设备标识持久化
+crates/win-platform/    全格式剪贴板快照/恢复、inject_text、单实例锁、全局键鼠钩子、系统托盘、开机自启、WASAPI 媒体静音、悬浮按钮
+crates/ui/              CPUI 设置窗口（设置 / 热词 / 引擎对比）与透明悬浮胶囊浮层
+crates/app/             Windows 守护进程入口、CLI（--once --wav / --settings）与状态机
+assets/opus.dll         云端引擎用 Opus 编码器（libopus，BSD）
+assets/dll/             豆包 SAMI Core SDK（audioeffect-mt.dll / sscronet.dll）
+assets/icon.ico         程序与托盘图标
+assets/float.ico        悬浮按钮图标
+docs/                   截图等文档资源
+.github/workflows/      GitHub Actions（rust-check.yml）
 THIRD_PARTY_NOTICES.md  第三方组件许可
 ```
 
@@ -191,5 +194,5 @@ THIRD_PARTY_NOTICES.md  第三方组件许可
 
 - 非官方项目。豆包本地识别调用豆包输入法内置的 SDK 与凭据；豆包云端、千问、微信输入法、百度输入法与讯飞识别是按各自官方客户端的行为重写的协议实现，其中讯飞使用客户端内置的 APPID/API Key/Secret，其余复用客户端公开标识或匿名设备注册，与字节跳动、阿里、腾讯、百度、科大讯飞均无关联。账号与数据使用受对应服务条款约束。
 - 云端识别协议可能随官方客户端更新发生变化，若某引擎突然失败，可先切换到其他引擎，再打开日志文件夹定位。
-- 仅供个人学习使用，请勿分发 `app/dll` 中的豆包 SDK 文件。
+- 仅供个人学习使用，请勿分发 `assets/dll` 中的豆包 SDK 文件。
 - 快捷键没反应时先看托盘菜单的“打开日志文件夹”里的当天日志，常见原因是组合键被其他软件占用。

@@ -1,8 +1,8 @@
 # 第三方组件声明
 
-## Opus（app/opus.dll）
+## Opus（assets/opus.dll）
 
-微信输入法识别引擎使用 `app/opus.dll` 做 Opus 编码。该库为 libopus 1.6.1，
+微信输入法识别引擎使用 `assets/opus.dll` 做 Opus 编码。该库为 libopus 1.6.1，
 采用 BSD 3-Clause 许可，版权与许可全文如下。
 
 ```
