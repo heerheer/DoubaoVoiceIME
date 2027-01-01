@@ -1,5 +1,6 @@
 pub mod baidu;
 pub mod doubao;
+pub mod identity;
 pub mod ifly;
 pub mod opus;
 pub mod proto;

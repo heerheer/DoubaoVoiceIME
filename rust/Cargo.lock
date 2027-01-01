@@ -1101,6 +1101,8 @@ dependencies = [
  "httpdate",
  "libloading",
  "md-5",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha1 0.10.7",
@@ -1108,6 +1110,7 @@ dependencies = [
  "tungstenite",
  "ureq",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

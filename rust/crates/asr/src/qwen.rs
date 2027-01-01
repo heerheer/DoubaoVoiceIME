@@ -1,8 +1,9 @@
-use crate::{percent_encode_unreserved, AsrEngine, AsrError, AsrSession, PBuf};
+use crate::{identity, percent_encode_unreserved, AsrEngine, AsrError, AsrSession, PBuf};
 use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use doubao_voice_core::AsrEngineKind;
 use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha1::Sha1;
 use std::net::TcpStream;
@@ -11,7 +12,7 @@ use std::sync::{
     Arc, Condvar, Mutex,
 };
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tungstenite::{
     client::IntoClientRequest, http::HeaderValue, stream::MaybeTlsStream, Message, WebSocket,
 };
@@ -25,20 +26,30 @@ pub const AES_KEY: &[u8; 16] = b"a0a6237b2b735a54";
 pub const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15 TONGYI_DESKTOP/0.1.0 QuarkPC/ime_voice";
 pub const CHUNK_BYTES: usize = 3_840;
 pub const LEAD_BYTES: usize = 6_400;
+const DATA_FILE: &str = "qwen.json";
 const MAX_PENDING_BYTES: usize = 16_000 * 2 * 30;
 
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+#[derive(Serialize, Deserialize)]
+struct QwenData {
+    utdid: String,
 }
 
-fn new_utdid() -> String {
+fn now_ms() -> u64 {
+    identity::now_ms()
+}
+
+fn load_or_create_utdid() -> String {
+    if let Some(data) = identity::load_data::<QwenData>(DATA_FILE) {
+        if !data.utdid.is_empty() {
+            return data.utdid;
+        }
+    }
     let hex_id = Uuid::new_v4().simple().to_string().to_ascii_uppercase();
-    format!("VK{}", &hex_id[..20])
+    let utdid = format!("VK{}", &hex_id[..20]);
+    let _ = identity::save_data(DATA_FILE, &QwenData { utdid: utdid.clone() });
+    utdid
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,7 +245,7 @@ impl AsrEngine for QwenEngine {
 
     fn start_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
         let chid = format!("{}_1", Uuid::new_v4());
-        let auth = QwenAuth::build(&new_utdid(), &chid, now_ms());
+        let auth = QwenAuth::build(&load_or_create_utdid(), &chid, now_ms());
         let url = format!("{WS_BASE}?{}", auth.query());
         let mut req = url
             .as_str()
