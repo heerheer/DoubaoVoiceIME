@@ -123,8 +123,13 @@ mod win {
     use doubao_voice_asr::create_engine;
     use doubao_voice_audio::{MicCapture, PeakMeter};
     use doubao_voice_core::config::MicMode;
-    use doubao_voice_core::{Config, APP_RELEASE, DEFAULT_HOTKEY};
+    use doubao_voice_core::{
+        append_log, Config, VoiceMode, APP_RELEASE, DEFAULT_HOTKEY,
+    };
+    use doubao_voice_win_platform::autostart;
     use doubao_voice_win_platform::hooks::{self, HookEvent};
+    use doubao_voice_win_platform::media_mute::MediaMuter;
+    use doubao_voice_win_platform::overlay::{FloatButtonHandle, OverlayHandle};
     use doubao_voice_win_platform::tray::{self, TrayAction};
     use doubao_voice_win_platform::win32::{self, SingleInstance};
     use doubao_voice_win_platform::HotkeySpec;
@@ -139,6 +144,7 @@ mod win {
     enum DaemonEvent {
         Hook(HookEvent),
         Tray(TrayAction),
+        FloatToggle,
     }
 
     fn now_ms() -> u64 {
@@ -157,12 +163,14 @@ mod win {
             .map(ToOwned::to_owned)
     }
 
-    fn open_mic(cfg: &Config, meter: &Arc<PeakMeter>) -> Option<MicCapture> {
+    fn open_mic(cfg: &Config, meter: &Arc<PeakMeter>, log_dir: &Path) -> Option<MicCapture> {
         let dev = mic_device_name(cfg);
         match MicCapture::open(dev.as_deref(), Arc::clone(meter)) {
             Ok(mic) => Some(mic),
             Err(err) => {
-                eprintln!("warning: mic open failed: {err}");
+                let msg = format!("mic open failed: {err}");
+                eprintln!("warning: {msg}");
+                append_log(log_dir, &msg);
                 None
             }
         }
@@ -195,27 +203,132 @@ mod win {
         args: &CliArgs,
         cfg: &Config,
         hotwords_path: &Path,
+        log_dir: &Path,
+        overlay: Option<&OverlayHandle>,
     ) {
+        if let Some(ov) = overlay {
+            if cfg.show_overlay {
+                ov.show("正在识别…", 0.35);
+            }
+        }
         match handle.finish() {
             Ok(raw) => {
                 let text = postprocess_text(&raw, cfg, hotwords_path);
                 if text.trim().is_empty() {
+                    if let Some(ov) = overlay {
+                        ov.hide();
+                    }
                     return;
                 }
                 if args.no_inject {
-                    println!("result (no-inject): {text}");
+                    let msg = format!("result (no-inject): {text}");
+                    println!("{msg}");
+                    append_log(log_dir, &msg);
+                    if let Some(ov) = overlay {
+                        if cfg.show_overlay && cfg.done_tip {
+                            ov.show("已识别", 0.0);
+                        } else {
+                            ov.hide();
+                        }
+                    }
                 } else {
                     let ok = win32::inject_text(args.inject, &text, cfg.clipboard_backup);
+                    let msg = format!("inject ok={ok} len={}", text.chars().count());
+                    append_log(log_dir, &msg);
                     if args.verbose {
-                        println!("inject ok={ok} len={} text={text}", text.chars().count());
+                        println!("{msg} text={text}");
+                    }
+                    if let Some(ov) = overlay {
+                        if cfg.show_overlay && cfg.done_tip {
+                            ov.show(if ok { "已输入" } else { "已复制到剪贴板" }, 0.0);
+                        } else {
+                            ov.hide();
+                        }
                     }
                 }
             }
             Err(err) => {
+                let msg = format!("asr error: {err}");
+                append_log(log_dir, &msg);
                 if args.verbose {
-                    eprintln!("asr error: {err}");
+                    eprintln!("{msg}");
+                }
+                if let Some(ov) = overlay {
+                    ov.hide();
                 }
             }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_capture(
+        args: &CliArgs,
+        cfg: &Config,
+        meter: &Arc<PeakMeter>,
+        mic: &mut Option<MicCapture>,
+        muter: &mut MediaMuter,
+        overlay: Option<&OverlayHandle>,
+        float_btn: Option<&FloatButtonHandle>,
+        log_dir: &Path,
+    ) -> Option<SessionHandle> {
+        if mic.is_none() {
+            *mic = open_mic(cfg, meter, log_dir);
+        }
+        let kind = args.engine.unwrap_or(cfg.asr_engine);
+        match create_engine(kind).and_then(|e| e.start_session()) {
+            Ok(sess) => {
+                if cfg.media_mute {
+                    let muted = muter.mute_playing();
+                    if args.verbose {
+                        println!("muted {muted} audio session(s)");
+                    }
+                }
+                let (sink, handle) = SessionAudioSink::start(sess);
+                if let Some(m) = mic.as_ref() {
+                    m.attach(sink);
+                }
+                if let Some(ov) = overlay {
+                    if cfg.show_overlay {
+                        ov.show("正在聆听…", meter.get().clamp(0.05, 1.0));
+                    }
+                }
+                if let Some(btn) = float_btn {
+                    btn.set_recording(true);
+                }
+                let msg = format!("recording started (engine={kind})");
+                append_log(log_dir, &msg);
+                if args.verbose {
+                    println!("{msg}");
+                }
+                Some(handle)
+            }
+            Err(err) => {
+                let msg = format!("start session error: {err}");
+                eprintln!("{msg}");
+                append_log(log_dir, &msg);
+                if cfg.mic_mode == MicMode::Press {
+                    *mic = None;
+                }
+                None
+            }
+        }
+    }
+
+    fn stop_capture(
+        cfg: &Config,
+        mic: &mut Option<MicCapture>,
+        muter: &mut MediaMuter,
+        float_btn: Option<&FloatButtonHandle>,
+    ) {
+        if let Some(m) = mic.as_ref() {
+            m.detach();
+        }
+        if cfg.mic_mode == MicMode::Press {
+            *mic = None;
+        }
+        muter.restore();
+        if let Some(btn) = float_btn {
+            btn.set_recording(false);
         }
     }
 
@@ -234,18 +347,52 @@ mod win {
 
         let config_path = Path::new("config.json");
         let hotwords_path = Path::new("hotwords.txt");
+        let log_dir = Path::new("logs");
         let mut cfg = Config::load(config_path);
+        autostart::refresh_autostart();
+
         let engine_kind = args.engine.unwrap_or(cfg.asr_engine);
-        println!("DoubaoVoice daemon v{APP_RELEASE} ready (engine={engine_kind}, hotkey={})", cfg.hotkey);
+        let ready_msg = format!(
+            "DoubaoVoice daemon v{APP_RELEASE} ready (engine={engine_kind}, hotkey={}, mode={:?})",
+            cfg.hotkey, cfg.voice_mode
+        );
+        println!("{ready_msg}");
+        append_log(log_dir, &ready_msg);
 
         let meter = Arc::new(PeakMeter::new());
         let mut mic = if cfg.mic_mode == MicMode::Always {
-            open_mic(&cfg, &meter)
+            open_mic(&cfg, &meter, log_dir)
+        } else {
+            None
+        };
+        let mut muter = MediaMuter::new();
+
+        let overlay = if !args.no_ui {
+            Some(OverlayHandle::spawn())
         } else {
             None
         };
 
         let (tx, rx) = mpsc::channel::<DaemonEvent>();
+
+        let spawn_float = |tx_main: &mpsc::Sender<DaemonEvent>| -> FloatButtonHandle {
+            let (ftx, frx) = mpsc::channel::<()>();
+            let fwd_tx = tx_main.clone();
+            thread::spawn(move || {
+                for () in frx {
+                    if fwd_tx.send(DaemonEvent::FloatToggle).is_err() {
+                        break;
+                    }
+                }
+            });
+            FloatButtonHandle::spawn(ftx)
+        };
+
+        let mut float_btn = if !args.no_ui && cfg.float_visible {
+            Some(spawn_float(&tx))
+        } else {
+            None
+        };
 
         let hook_tx = tx.clone();
         let initial_spec = parse_hotkey(&cfg.hotkey);
@@ -283,7 +430,6 @@ mod win {
                 let _ = fwd.join();
             });
         }
-        drop(tx);
 
         let mut state = AppState::Idle;
         let mut active_session: Option<SessionHandle> = None;
@@ -298,78 +444,140 @@ mod win {
                     hooks::update_hotkey(parse_hotkey(&cfg.hotkey), parse_commit_key(&cfg.commit_key));
                     if cfg.mic_mode == MicMode::Always {
                         if mic.is_none() {
-                            mic = open_mic(&cfg, &meter);
+                            mic = open_mic(&cfg, &meter, log_dir);
                         }
                     } else if active_session.is_none() {
                         mic = None;
                     }
-                    println!("config reloaded (engine={}, hotkey={})", cfg.asr_engine, cfg.hotkey);
+                    if !args.no_ui {
+                        if cfg.float_visible && float_btn.is_none() {
+                            float_btn = Some(spawn_float(&tx));
+                        } else if !cfg.float_visible && float_btn.is_some() {
+                            float_btn = None;
+                        }
+                    }
+                    let msg = format!(
+                        "config reloaded (engine={}, hotkey={}, mode={:?})",
+                        cfg.asr_engine, cfg.hotkey, cfg.voice_mode
+                    );
+                    println!("{msg}");
+                    append_log(log_dir, &msg);
                 }
                 DaemonEvent::Tray(TrayAction::Quit) => {
-                    if let Some(m) = mic.as_ref() {
-                        m.detach();
-                    }
+                    stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
                     if let Some(handle) = active_session.take() {
                         handle.cancel();
                     }
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.hide();
+                    }
+                    append_log(log_dir, "daemon exiting");
                     break;
                 }
-                DaemonEvent::Hook(HookEvent::HotkeyDown) => {
-                    if !matches!(state, AppState::Idle) {
-                        continue;
-                    }
-                    cfg = Config::load(config_path);
-                    let (next_state, effect) =
-                        state.transition(AppEvent::HotkeyPressed { now_ms: now_ms() });
-                    state = next_state;
-                    if effect == AppEffect::StartCapture {
-                        if mic.is_none() {
-                            mic = open_mic(&cfg, &meter);
-                        }
-                        let kind = args.engine.unwrap_or(cfg.asr_engine);
-                        match create_engine(kind).and_then(|e| e.start_session()) {
-                            Ok(sess) => {
-                                let (sink, handle) = SessionAudioSink::start(sess);
-                                if let Some(m) = mic.as_ref() {
-                                    m.attach(sink);
-                                }
+                DaemonEvent::FloatToggle => {
+                    if matches!(state, AppState::Idle) {
+                        cfg = Config::load(config_path);
+                        let (next_state, effect) =
+                            state.transition(AppEvent::HotkeyPressed { now_ms: now_ms() });
+                        if effect == AppEffect::StartCapture {
+                            if let Some(handle) = start_capture(
+                                args,
+                                &cfg,
+                                &meter,
+                                &mut mic,
+                                &mut muter,
+                                overlay.as_ref(),
+                                float_btn.as_ref(),
+                                log_dir,
+                            ) {
                                 active_session = Some(handle);
-                                if args.verbose {
-                                    println!("recording started (engine={kind})");
-                                }
-                            }
-                            Err(err) => {
-                                eprintln!("start session error: {err}");
-                                if cfg.mic_mode == MicMode::Press {
-                                    mic = None;
-                                }
+                                state = next_state;
+                            } else {
                                 state = AppState::Idle;
                             }
                         }
+                    } else {
+                        stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
+                        if let Some(handle) = active_session.take() {
+                            finish_and_inject(
+                                handle,
+                                args,
+                                &cfg,
+                                hotwords_path,
+                                log_dir,
+                                overlay.as_ref(),
+                            );
+                        }
+                        state = AppState::Idle;
+                    }
+                }
+                DaemonEvent::Hook(HookEvent::HotkeyDown) => {
+                    if matches!(state, AppState::Idle) {
+                        cfg = Config::load(config_path);
+                        let (next_state, effect) =
+                            state.transition(AppEvent::HotkeyPressed { now_ms: now_ms() });
+                        if effect == AppEffect::StartCapture {
+                            if let Some(handle) = start_capture(
+                                args,
+                                &cfg,
+                                &meter,
+                                &mut mic,
+                                &mut muter,
+                                overlay.as_ref(),
+                                float_btn.as_ref(),
+                                log_dir,
+                            ) {
+                                active_session = Some(handle);
+                                state = next_state;
+                            } else {
+                                state = AppState::Idle;
+                            }
+                        }
+                    } else if cfg.voice_mode == VoiceMode::HandsFree {
+                        stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
+                        if let Some(handle) = active_session.take() {
+                            finish_and_inject(
+                                handle,
+                                args,
+                                &cfg,
+                                hotwords_path,
+                                log_dir,
+                                overlay.as_ref(),
+                            );
+                        }
+                        state = AppState::Idle;
                     }
                 }
                 DaemonEvent::Hook(HookEvent::HotkeyUp) => {
+                    if cfg.voice_mode == VoiceMode::HandsFree {
+                        continue;
+                    }
                     let (next_state, effect) = state.transition(AppEvent::HotkeyReleased {
                         now_ms: now_ms(),
                         min_hold_ms: cfg.min_hold_ms as u64,
                     });
                     state = next_state;
-                    if let Some(m) = mic.as_ref() {
-                        m.detach();
-                    }
-                    if cfg.mic_mode == MicMode::Press {
-                        mic = None;
-                    }
+                    stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
                     match effect {
                         AppEffect::CancelSession => {
                             if let Some(handle) = active_session.take() {
                                 handle.cancel();
                             }
+                            if let Some(ov) = overlay.as_ref() {
+                                ov.hide();
+                            }
                             state = AppState::Idle;
                         }
                         AppEffect::StopCaptureAndRecognize => {
                             if let Some(handle) = active_session.take() {
-                                finish_and_inject(handle, args, &cfg, hotwords_path);
+                                finish_and_inject(
+                                    handle,
+                                    args,
+                                    &cfg,
+                                    hotwords_path,
+                                    log_dir,
+                                    overlay.as_ref(),
+                                );
                             }
                             state = AppState::Idle;
                         }
@@ -377,27 +585,28 @@ mod win {
                     }
                 }
                 DaemonEvent::Hook(HookEvent::CommitNow) => {
-                    if let Some(m) = mic.as_ref() {
-                        m.detach();
-                    }
-                    if cfg.mic_mode == MicMode::Press {
-                        mic = None;
-                    }
+                    stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
                     if let Some(handle) = active_session.take() {
-                        finish_and_inject(handle, args, &cfg, hotwords_path);
+                        finish_and_inject(
+                            handle,
+                            args,
+                            &cfg,
+                            hotwords_path,
+                            log_dir,
+                            overlay.as_ref(),
+                        );
                     }
                     state = AppState::Idle;
                 }
                 DaemonEvent::Hook(HookEvent::Cancel) => {
-                    if let Some(m) = mic.as_ref() {
-                        m.detach();
-                    }
-                    if cfg.mic_mode == MicMode::Press {
-                        mic = None;
-                    }
+                    stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
                     if let Some(handle) = active_session.take() {
                         handle.cancel();
                     }
+                    if let Some(ov) = overlay.as_ref() {
+                        ov.hide();
+                    }
+                    append_log(log_dir, "recording cancelled");
                     state = AppState::Idle;
                 }
             }

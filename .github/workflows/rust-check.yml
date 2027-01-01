@@ -22,12 +22,20 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --workspace
       - run: cargo build --workspace --release
+      - name: Stage Windows release bundle
+        if: runner.os == 'Windows'
+        working-directory: .
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-bundle/dll | Out-Null
+          Copy-Item rust/target/release/doubao-voice.exe release-bundle/
+          Copy-Item app/opus.dll release-bundle/
+          Copy-Item app/dll/audioeffect-mt.dll release-bundle/dll/
+          Copy-Item app/dll/sscronet.dll release-bundle/dll/
       - name: Upload Windows binary artifact
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7
         with:
           name: DoubaoVoice-rust-${{ github.sha }}
-          path: |
-            rust/target/release/doubao-voice.exe
-            app/opus.dll
+          path: release-bundle/
           if-no-files-found: error

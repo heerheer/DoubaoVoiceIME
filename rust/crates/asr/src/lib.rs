@@ -1,5 +1,6 @@
 pub mod baidu;
 pub mod doubao;
+pub mod doubao_local;
 pub mod identity;
 pub mod ifly;
 pub mod opus;
@@ -72,7 +73,7 @@ pub fn create_engine(kind: AsrEngineKind) -> Result<Box<dyn AsrEngine>, AsrError
         AsrEngineKind::DoubaoApi => Ok(Box::new(doubao::DoubaoApiEngine::new())),
         AsrEngineKind::Baidu => Ok(Box::new(baidu::BaiduEngine::new())),
         AsrEngineKind::Wetype => Ok(Box::new(wetype::WeChatEngine::new())),
-        AsrEngineKind::Doubao => Err(AsrError::NotImplemented(AsrEngineKind::Doubao)),
+        AsrEngineKind::Doubao => Ok(Box::new(doubao_local::DoubaoLocalEngine::new())),
     }
 }
 

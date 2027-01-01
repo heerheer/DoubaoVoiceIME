@@ -1,8 +1,14 @@
+#[cfg(windows)]
+pub mod autostart;
 pub mod clipboard;
 #[cfg(windows)]
 pub mod hooks;
 pub mod hotkey;
 pub mod inject;
+#[cfg(windows)]
+pub mod media_mute;
+#[cfg(windows)]
+pub mod overlay;
 #[cfg(windows)]
 pub mod tray;
 #[cfg(windows)]
