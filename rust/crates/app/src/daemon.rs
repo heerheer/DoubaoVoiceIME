@@ -495,6 +495,8 @@ mod win {
                             } else {
                                 state = AppState::Idle;
                             }
+                        } else {
+                            state = next_state;
                         }
                     } else {
                         stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
@@ -532,6 +534,8 @@ mod win {
                             } else {
                                 state = AppState::Idle;
                             }
+                        } else {
+                            state = next_state;
                         }
                     } else if cfg.voice_mode == VoiceMode::HandsFree {
                         stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
