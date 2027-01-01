@@ -3,4 +3,9 @@ name = "doubao-voice-audio"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+capture = ["dep:cpal"]
+
 [dependencies]
+cpal = { version = "0.15", optional = true }

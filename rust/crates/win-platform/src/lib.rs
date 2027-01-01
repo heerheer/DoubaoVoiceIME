@@ -1,6 +1,10 @@
 pub mod clipboard;
+#[cfg(windows)]
+pub mod hooks;
 pub mod hotkey;
 pub mod inject;
+#[cfg(windows)]
+pub mod tray;
 #[cfg(windows)]
 pub mod win32;
 

@@ -8,6 +8,7 @@ pub const OPUS_SET_VBR: i32 = 4006;
 pub const OPUS_GET_FINAL_RANGE: i32 = 4036;
 pub const OPUS_SAMPLE_RATE: i32 = 16_000;
 pub const OPUS_CHANNELS: i32 = 1;
+#[cfg(windows)]
 const OPUS_MAX_PACKET: usize = 4_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

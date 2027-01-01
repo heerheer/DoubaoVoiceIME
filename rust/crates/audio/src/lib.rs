@@ -1,8 +1,12 @@
 pub mod buffer;
+pub mod capture;
 pub mod meter;
 pub mod wav;
 
 pub use buffer::PreRollBuffer;
+pub use capture::pcm_convert_to_16k_mono_i16_le;
+#[cfg(feature = "capture")]
+pub use capture::{list_input_devices, CaptureError, MicCapture};
 pub use meter::{compute_peak_i16_le, PeakMeter};
 pub use wav::{WavError, WavPcm16};
 
