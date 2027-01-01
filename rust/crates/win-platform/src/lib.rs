@@ -1,6 +1,8 @@
 pub mod clipboard;
 pub mod hotkey;
 pub mod inject;
+#[cfg(windows)]
+pub mod win32;
 
 pub use clipboard::{
     should_restore_after_paste, should_skip_format, ClipboardEntry, ClipboardSnapshot,

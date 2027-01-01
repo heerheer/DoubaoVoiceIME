@@ -75,8 +75,8 @@ impl AsrEngine for WeChatEngine {
     }
 
     fn start_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
-        // WeType requires 16 kbps / 20 ms Opus frames encoded via `app/opus.dll`.
-        let _encoder = OpusEncoder::new(16_000, 20, OpusApplication::Voip)?;
+        // WeType requires 16 kbps / complexity 9 VOIP Opus frames encoded via `app/opus.dll`.
+        let _encoder = OpusEncoder::new(16_000, 9, OpusApplication::Voip, None)?;
         Err(AsrError::NotImplemented(AsrEngineKind::Wetype))
     }
 }

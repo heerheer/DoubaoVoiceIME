@@ -151,8 +151,8 @@ impl AsrEngine for BaiduEngine {
     }
 
     fn start_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
-        // Baidu requires 32 kbps / 10 ms Opus frames encoded via `app/opus.dll`.
-        let _encoder = OpusEncoder::new(32_000, 10, OpusApplication::Audio)?;
+        // Baidu requires 32 kbps / complexity 10 / CBR (vbr=0) Opus frames via `app/opus.dll`.
+        let _encoder = OpusEncoder::new(32_000, 10, OpusApplication::Audio, Some(0))?;
         Err(AsrError::NotImplemented(AsrEngineKind::Baidu))
     }
 }

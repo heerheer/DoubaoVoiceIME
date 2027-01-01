@@ -262,8 +262,8 @@ impl AsrEngine for DoubaoApiEngine {
     }
 
     fn start_session(&self) -> Result<Box<dyn AsrSession>, AsrError> {
-        // Doubao cloud API requires 16 kbps / 20 ms VOIP Opus frames via `app/opus.dll`.
-        let _encoder = OpusEncoder::new(16_000, 20, OpusApplication::Voip)?;
+        // Doubao cloud API requires 16 kbps / complexity 5 VOIP Opus frames via `app/opus.dll`.
+        let _encoder = OpusEncoder::new(16_000, 5, OpusApplication::Voip, None)?;
         Err(AsrError::NotImplemented(AsrEngineKind::DoubaoApi))
     }
 }
