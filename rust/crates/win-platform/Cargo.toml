@@ -1,0 +1,6 @@
+[package]
+name = "doubao-voice-win-platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

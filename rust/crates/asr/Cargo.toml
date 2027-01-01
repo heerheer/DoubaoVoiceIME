@@ -1,0 +1,9 @@
+[package]
+name = "doubao-voice-asr"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+doubao-voice-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true

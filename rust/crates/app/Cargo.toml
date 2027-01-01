@@ -1,0 +1,9 @@
+[package]
+name = "doubao-voice"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+doubao-voice-core = { path = "../core" }
+doubao-voice-audio = { path = "../audio" }
+doubao-voice-win-platform = { path = "../win-platform" }

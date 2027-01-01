@@ -23,3 +23,6 @@ app/config.json
 
 # 热词替换规则（运行时生成）
 app/hotwords.txt
+
+# Rust 构建产物
+rust/target/

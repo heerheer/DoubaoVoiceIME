@@ -1,0 +1,58 @@
+pub mod proto;
+pub mod smart;
+pub mod snappy;
+
+pub use proto::{
+    encode_uvarint, pb_bytes, pb_parse, pb_string, pb_varint, pkcs7_pad, pkcs7_unpad, read_varint,
+    PBuf, PbField, PbValue, ProtoError,
+};
+pub use smart::{
+    parse_smart_response, SmartOutcome, SmartRequest, SmartResponse, SCENE_TEXT_ORGANIZATION,
+    SMART_ORGANIZE_URL,
+};
+pub use snappy::{snappy_compress, snappy_decompress, SnappyError};
+
+use doubao_voice_core::AsrEngineKind;
+use std::fmt;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AsrEvent {
+    Partial(String),
+    Final(String),
+    Error(String),
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AsrError {
+    NotImplemented(AsrEngineKind),
+    Protocol(String),
+    Network(String),
+    EmptyResult,
+}
+
+impl fmt::Display for AsrError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AsrError::NotImplemented(kind) => write!(f, "engine not implemented yet: {kind}"),
+            AsrError::Protocol(msg) => write!(f, "protocol error: {msg}"),
+            AsrError::Network(msg) => write!(f, "network error: {msg}"),
+            AsrError::EmptyResult => write!(f, "empty recognition result"),
+        }
+    }
+}
+
+impl std::error::Error for AsrError {}
+
+/// Active streaming ASR recognition session.
+pub trait AsrSession: Send {
+    fn push_pcm(&mut self, pcm_bytes: &[u8]) -> Result<(), AsrError>;
+    fn finish(&mut self) -> Result<String, AsrError>;
+    fn cancel(&mut self);
+}
+
+/// Factory interface implemented by all local and cloud ASR engines.
+pub trait AsrEngine: Send + Sync {
+    fn kind(&self) -> AsrEngineKind;
+    fn start_session(&self) -> Result<Box<dyn AsrSession>, AsrError>;
+}
