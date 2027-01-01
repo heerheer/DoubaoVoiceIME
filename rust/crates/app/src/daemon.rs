@@ -95,8 +95,17 @@ impl SessionHandle {
     }
 }
 
-/// Applies formatting, hotword replacement, and optional smart text organization.
-pub fn postprocess_text(raw_text: &str, cfg: &Config, hotwords_path: &Path) -> String {
+/// Applies formatting, hotword replacement, and optional smart text organization,
+/// invoking `on_polishing` right before calling the smart organization endpoint.
+pub fn postprocess_text_with_stage<F>(
+    raw_text: &str,
+    cfg: &Config,
+    hotwords_path: &Path,
+    on_polishing: F,
+) -> String
+where
+    F: FnOnce(),
+{
     let rules = load_hotwords(hotwords_path);
     let mut formatted = apply_hotwords(
         &format_text(
@@ -108,6 +117,7 @@ pub fn postprocess_text(raw_text: &str, cfg: &Config, hotwords_path: &Path) -> S
         &rules,
     );
     if cfg.smart_text && !formatted.trim().is_empty() {
+        on_polishing();
         if let Ok(SmartOutcome::Rewritten(rewritten)) = smart::organize(&formatted, 15) {
             formatted = apply_hotwords(&rewritten, &rules);
         }
@@ -115,25 +125,29 @@ pub fn postprocess_text(raw_text: &str, cfg: &Config, hotwords_path: &Path) -> S
     formatted
 }
 
+/// Applies formatting, hotword replacement, and optional smart text organization.
+pub fn postprocess_text(raw_text: &str, cfg: &Config, hotwords_path: &Path) -> String {
+    postprocess_text_with_stage(raw_text, cfg, hotwords_path, || {})
+}
+
 #[cfg(windows)]
 mod win {
-    use super::{postprocess_text, SessionAudioSink, SessionHandle};
+    use super::{postprocess_text_with_stage, SessionAudioSink, SessionHandle};
     use crate::cli::CliArgs;
     use crate::state::{AppEffect, AppEvent, AppState};
-    use doubao_voice_asr::create_engine;
+    use doubao_voice_asr::{create_engine, AsrError};
     use doubao_voice_audio::{MicCapture, PeakMeter};
     use doubao_voice_core::config::MicMode;
-    use doubao_voice_core::{
-        append_log, Config, VoiceMode, APP_RELEASE, DEFAULT_HOTKEY,
-    };
+    use doubao_voice_core::{append_log, Config, VoiceMode, APP_RELEASE, DEFAULT_HOTKEY};
+    use doubao_voice_ui::{run_overlay, OverlayController};
     use doubao_voice_win_platform::autostart;
     use doubao_voice_win_platform::hooks::{self, HookEvent};
     use doubao_voice_win_platform::media_mute::MediaMuter;
-    use doubao_voice_win_platform::overlay::{FloatButtonHandle, OverlayHandle};
+    use doubao_voice_win_platform::overlay::FloatButtonHandle;
     use doubao_voice_win_platform::tray::{self, TrayAction};
     use doubao_voice_win_platform::win32::{self, SingleInstance};
     use doubao_voice_win_platform::HotkeySpec;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode};
     use std::sync::{mpsc, Arc};
     use std::thread;
@@ -145,6 +159,7 @@ mod win {
         Hook(HookEvent),
         Tray(TrayAction),
         FloatToggle,
+        RecognizeFinished,
     }
 
     fn now_ms() -> u64 {
@@ -198,66 +213,96 @@ mod win {
         }
     }
 
-    fn finish_and_inject(
+    fn spawn_finish_and_inject(
         handle: SessionHandle,
         args: &CliArgs,
         cfg: &Config,
         hotwords_path: &Path,
         log_dir: &Path,
-        overlay: Option<&OverlayHandle>,
+        overlay: Option<&OverlayController>,
+        tx: &mpsc::Sender<DaemonEvent>,
     ) {
         if let Some(ov) = overlay {
             if cfg.show_overlay {
-                ov.show("正在识别…", 0.35);
+                ov.set_processing(false);
             }
         }
-        match handle.finish() {
-            Ok(raw) => {
-                let text = postprocess_text(&raw, cfg, hotwords_path);
-                if text.trim().is_empty() {
-                    if let Some(ov) = overlay {
-                        ov.hide();
-                    }
-                    return;
-                }
-                if args.no_inject {
-                    let msg = format!("result (no-inject): {text}");
-                    println!("{msg}");
-                    append_log(log_dir, &msg);
-                    if let Some(ov) = overlay {
-                        if cfg.show_overlay && cfg.done_tip {
-                            ov.show("已识别", 0.0);
-                        } else {
-                            ov.hide();
+        let args = args.clone();
+        let cfg = cfg.clone();
+        let hotwords_path = hotwords_path.to_path_buf();
+        let log_dir = log_dir.to_path_buf();
+        let overlay = overlay.cloned();
+        let done_tx = tx.clone();
+
+        thread::spawn(move || {
+            match handle.finish() {
+                Ok(raw) => {
+                    let ov_polish = overlay.clone();
+                    let show_ov = cfg.show_overlay;
+                    let text = postprocess_text_with_stage(&raw, &cfg, &hotwords_path, || {
+                        if show_ov {
+                            if let Some(ov) = ov_polish.as_ref() {
+                                ov.set_processing(true);
+                            }
+                        }
+                    });
+                    if text.trim().is_empty() {
+                        if cfg.show_overlay {
+                            if let Some(ov) = overlay.as_ref() {
+                                ov.set_error("未检测到声音");
+                            }
+                        }
+                    } else if args.no_inject {
+                        let msg = format!("result (no-inject): {text}");
+                        println!("{msg}");
+                        append_log(&log_dir, &msg);
+                        if let Some(ov) = overlay.as_ref() {
+                            if cfg.show_overlay && cfg.done_tip {
+                                ov.set_done(Some("已识别".to_string()));
+                            } else {
+                                ov.hide();
+                            }
+                        }
+                    } else {
+                        let ok = win32::inject_text(args.inject, &text, cfg.clipboard_backup);
+                        let msg = format!("inject ok={ok} len={}", text.chars().count());
+                        append_log(&log_dir, &msg);
+                        if args.verbose {
+                            println!("{msg} text={text}");
+                        }
+                        if let Some(ov) = overlay.as_ref() {
+                            if cfg.show_overlay && cfg.done_tip {
+                                ov.set_done(Some(
+                                    if ok { "已输入" } else { "已复制" }.to_string(),
+                                ));
+                            } else {
+                                ov.hide();
+                            }
                         }
                     }
-                } else {
-                    let ok = win32::inject_text(args.inject, &text, cfg.clipboard_backup);
-                    let msg = format!("inject ok={ok} len={}", text.chars().count());
-                    append_log(log_dir, &msg);
+                }
+                Err(AsrError::EmptyResult) => {
+                    if cfg.show_overlay {
+                        if let Some(ov) = overlay.as_ref() {
+                            ov.set_error("未检测到声音");
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("asr error: {err}");
+                    append_log(&log_dir, &msg);
                     if args.verbose {
-                        println!("{msg} text={text}");
+                        eprintln!("{msg}");
                     }
-                    if let Some(ov) = overlay {
-                        if cfg.show_overlay && cfg.done_tip {
-                            ov.show(if ok { "已输入" } else { "已复制到剪贴板" }, 0.0);
-                        } else {
-                            ov.hide();
+                    if cfg.show_overlay {
+                        if let Some(ov) = overlay.as_ref() {
+                            ov.set_error("识别失败");
                         }
                     }
                 }
             }
-            Err(err) => {
-                let msg = format!("asr error: {err}");
-                append_log(log_dir, &msg);
-                if args.verbose {
-                    eprintln!("{msg}");
-                }
-                if let Some(ov) = overlay {
-                    ov.hide();
-                }
-            }
-        }
+            let _ = done_tx.send(DaemonEvent::RecognizeFinished);
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -267,7 +312,7 @@ mod win {
         meter: &Arc<PeakMeter>,
         mic: &mut Option<MicCapture>,
         muter: &mut MediaMuter,
-        overlay: Option<&OverlayHandle>,
+        overlay: Option<&OverlayController>,
         float_btn: Option<&FloatButtonHandle>,
         log_dir: &Path,
     ) -> Option<SessionHandle> {
@@ -289,7 +334,9 @@ mod win {
                 }
                 if let Some(ov) = overlay {
                     if cfg.show_overlay {
-                        ov.show("正在聆听…", meter.get().clamp(0.05, 1.0));
+                        let badge = (cfg.voice_mode == VoiceMode::HandsFree)
+                            .then(|| "免按".to_string());
+                        ov.set_recording(badge);
                     }
                 }
                 if let Some(btn) = float_btn {
@@ -308,6 +355,11 @@ mod win {
                 append_log(log_dir, &msg);
                 if cfg.mic_mode == MicMode::Press {
                     *mic = None;
+                }
+                if let Some(ov) = overlay {
+                    if cfg.show_overlay {
+                        ov.set_error("启动识别失败");
+                    }
                 }
                 None
             }
@@ -332,23 +384,15 @@ mod win {
         }
     }
 
-    pub fn run_daemon(args: &CliArgs) -> ExitCode {
-        let _guard = match SingleInstance::acquire(SINGLE_INSTANCE_MUTEX) {
-            Ok(Some(g)) => g,
-            Ok(None) => {
-                eprintln!("DoubaoVoice is already running.");
-                return ExitCode::SUCCESS;
-            }
-            Err(err) => {
-                eprintln!("single-instance mutex error: {err}");
-                return ExitCode::FAILURE;
-            }
-        };
-
-        let config_path = Path::new("config.json");
-        let hotwords_path = Path::new("hotwords.txt");
-        let log_dir = Path::new("logs");
-        let mut cfg = Config::load(config_path);
+    fn run_daemon_worker(
+        args: CliArgs,
+        meter: Arc<PeakMeter>,
+        overlay: Option<OverlayController>,
+    ) {
+        let config_path = PathBuf::from("config.json");
+        let hotwords_path = PathBuf::from("hotwords.txt");
+        let log_dir = PathBuf::from("logs");
+        let mut cfg = Config::load(&config_path);
         autostart::refresh_autostart();
 
         let engine_kind = args.engine.unwrap_or(cfg.asr_engine);
@@ -357,21 +401,14 @@ mod win {
             cfg.hotkey, cfg.voice_mode
         );
         println!("{ready_msg}");
-        append_log(log_dir, &ready_msg);
+        append_log(&log_dir, &ready_msg);
 
-        let meter = Arc::new(PeakMeter::new());
         let mut mic = if cfg.mic_mode == MicMode::Always {
-            open_mic(&cfg, &meter, log_dir)
+            open_mic(&cfg, &meter, &log_dir)
         } else {
             None
         };
         let mut muter = MediaMuter::new();
-
-        let overlay = if !args.no_ui {
-            Some(OverlayHandle::spawn())
-        } else {
-            None
-        };
 
         let (tx, rx) = mpsc::channel::<DaemonEvent>();
 
@@ -436,15 +473,23 @@ mod win {
 
         for event in rx {
             match event {
+                DaemonEvent::RecognizeFinished => {
+                    if !matches!(state, AppState::Listening { .. }) {
+                        state = AppState::Idle;
+                    }
+                }
                 DaemonEvent::Tray(TrayAction::OpenSettings) => {
                     spawn_settings_window();
                 }
                 DaemonEvent::Tray(TrayAction::ReloadConfig) => {
-                    cfg = Config::load(config_path);
-                    hooks::update_hotkey(parse_hotkey(&cfg.hotkey), parse_commit_key(&cfg.commit_key));
+                    cfg = Config::load(&config_path);
+                    hooks::update_hotkey(
+                        parse_hotkey(&cfg.hotkey),
+                        parse_commit_key(&cfg.commit_key),
+                    );
                     if cfg.mic_mode == MicMode::Always {
                         if mic.is_none() {
-                            mic = open_mic(&cfg, &meter, log_dir);
+                            mic = open_mic(&cfg, &meter, &log_dir);
                         }
                     } else if active_session.is_none() {
                         mic = None;
@@ -461,7 +506,7 @@ mod win {
                         cfg.asr_engine, cfg.hotkey, cfg.voice_mode
                     );
                     println!("{msg}");
-                    append_log(log_dir, &msg);
+                    append_log(&log_dir, &msg);
                 }
                 DaemonEvent::Tray(TrayAction::Quit) => {
                     stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
@@ -470,25 +515,26 @@ mod win {
                     }
                     if let Some(ov) = overlay.as_ref() {
                         ov.hide();
+                        ov.quit();
                     }
-                    append_log(log_dir, "daemon exiting");
+                    append_log(&log_dir, "daemon exiting");
                     break;
                 }
                 DaemonEvent::FloatToggle => {
                     if matches!(state, AppState::Idle) {
-                        cfg = Config::load(config_path);
+                        cfg = Config::load(&config_path);
                         let (next_state, effect) =
                             state.transition(AppEvent::HotkeyPressed { now_ms: now_ms() });
                         if effect == AppEffect::StartCapture {
                             if let Some(handle) = start_capture(
-                                args,
+                                &args,
                                 &cfg,
                                 &meter,
                                 &mut mic,
                                 &mut muter,
                                 overlay.as_ref(),
                                 float_btn.as_ref(),
-                                log_dir,
+                                &log_dir,
                             ) {
                                 active_session = Some(handle);
                                 state = next_state;
@@ -498,36 +544,41 @@ mod win {
                         } else {
                             state = next_state;
                         }
-                    } else {
+                    } else if matches!(state, AppState::Listening { .. }) {
                         stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
                         if let Some(handle) = active_session.take() {
-                            finish_and_inject(
+                            state = AppState::Recognizing {
+                                partial: String::new(),
+                            };
+                            spawn_finish_and_inject(
                                 handle,
-                                args,
+                                &args,
                                 &cfg,
-                                hotwords_path,
-                                log_dir,
+                                &hotwords_path,
+                                &log_dir,
                                 overlay.as_ref(),
+                                &tx,
                             );
+                        } else {
+                            state = AppState::Idle;
                         }
-                        state = AppState::Idle;
                     }
                 }
                 DaemonEvent::Hook(HookEvent::HotkeyDown) => {
                     if matches!(state, AppState::Idle) {
-                        cfg = Config::load(config_path);
+                        cfg = Config::load(&config_path);
                         let (next_state, effect) =
                             state.transition(AppEvent::HotkeyPressed { now_ms: now_ms() });
                         if effect == AppEffect::StartCapture {
                             if let Some(handle) = start_capture(
-                                args,
+                                &args,
                                 &cfg,
                                 &meter,
                                 &mut mic,
                                 &mut muter,
                                 overlay.as_ref(),
                                 float_btn.as_ref(),
-                                log_dir,
+                                &log_dir,
                             ) {
                                 active_session = Some(handle);
                                 state = next_state;
@@ -537,23 +588,33 @@ mod win {
                         } else {
                             state = next_state;
                         }
-                    } else if cfg.voice_mode == VoiceMode::HandsFree {
+                    } else if matches!(state, AppState::Listening { .. })
+                        && cfg.voice_mode == VoiceMode::HandsFree
+                    {
                         stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
                         if let Some(handle) = active_session.take() {
-                            finish_and_inject(
+                            state = AppState::Recognizing {
+                                partial: String::new(),
+                            };
+                            spawn_finish_and_inject(
                                 handle,
-                                args,
+                                &args,
                                 &cfg,
-                                hotwords_path,
-                                log_dir,
+                                &hotwords_path,
+                                &log_dir,
                                 overlay.as_ref(),
+                                &tx,
                             );
+                        } else {
+                            state = AppState::Idle;
                         }
-                        state = AppState::Idle;
                     }
                 }
                 DaemonEvent::Hook(HookEvent::HotkeyUp) => {
                     if cfg.voice_mode == VoiceMode::HandsFree {
+                        continue;
+                    }
+                    if !matches!(state, AppState::Listening { .. }) {
                         continue;
                     }
                     let (next_state, effect) = state.transition(AppEvent::HotkeyReleased {
@@ -574,46 +635,87 @@ mod win {
                         }
                         AppEffect::StopCaptureAndRecognize => {
                             if let Some(handle) = active_session.take() {
-                                finish_and_inject(
+                                state = AppState::Recognizing {
+                                    partial: String::new(),
+                                };
+                                spawn_finish_and_inject(
                                     handle,
-                                    args,
+                                    &args,
                                     &cfg,
-                                    hotwords_path,
-                                    log_dir,
+                                    &hotwords_path,
+                                    &log_dir,
                                     overlay.as_ref(),
+                                    &tx,
                                 );
+                            } else {
+                                state = AppState::Idle;
                             }
-                            state = AppState::Idle;
                         }
                         _ => {}
                     }
                 }
                 DaemonEvent::Hook(HookEvent::CommitNow) => {
-                    stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
                     if let Some(handle) = active_session.take() {
-                        finish_and_inject(
+                        stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
+                        state = AppState::Recognizing {
+                            partial: String::new(),
+                        };
+                        spawn_finish_and_inject(
                             handle,
-                            args,
+                            &args,
                             &cfg,
-                            hotwords_path,
-                            log_dir,
+                            &hotwords_path,
+                            &log_dir,
                             overlay.as_ref(),
+                            &tx,
                         );
                     }
-                    state = AppState::Idle;
                 }
                 DaemonEvent::Hook(HookEvent::Cancel) => {
                     stop_capture(&cfg, &mut mic, &mut muter, float_btn.as_ref());
-                    if let Some(handle) = active_session.take() {
-                        handle.cancel();
-                    }
+                    let had_session = active_session.take().map(|h| h.cancel()).is_some();
                     if let Some(ov) = overlay.as_ref() {
-                        ov.hide();
+                        if had_session && cfg.show_overlay {
+                            ov.set_error("已取消");
+                        } else {
+                            ov.hide();
+                        }
                     }
-                    append_log(log_dir, "recording cancelled");
+                    append_log(&log_dir, "recording cancelled");
                     state = AppState::Idle;
                 }
             }
+        }
+    }
+
+    pub fn run_daemon(args: &CliArgs) -> ExitCode {
+        let _guard = match SingleInstance::acquire(SINGLE_INSTANCE_MUTEX) {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                eprintln!("DoubaoVoice is already running.");
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("single-instance mutex error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let meter = Arc::new(PeakMeter::new());
+        if !args.no_ui {
+            let overlay = OverlayController::new(Arc::clone(&meter));
+            let worker_args = args.clone();
+            let worker_overlay = overlay.clone();
+            let worker = thread::spawn(move || {
+                run_daemon_worker(worker_args, meter, Some(worker_overlay));
+            });
+            let res = run_overlay(overlay);
+            if let Err(err) = res {
+                eprintln!("overlay UI error: {err}");
+            }
+            let _ = worker.join();
+        } else {
+            run_daemon_worker(args.clone(), meter, None);
         }
 
         ExitCode::SUCCESS

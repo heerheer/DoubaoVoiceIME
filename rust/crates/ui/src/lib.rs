@@ -1,3 +1,9 @@
+pub mod overlay;
+
+pub use overlay::{
+    run_overlay, OverlayApp, OverlayController, OverlayPhase, OVERLAY_CANVAS_H, OVERLAY_CANVAS_W,
+};
+
 use cpui::{App, Locale, Options, Ui, Waker};
 use doubao_voice_asr::create_engine;
 use doubao_voice_audio::WavPcm16;
