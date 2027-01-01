@@ -1,28 +1,20 @@
-__pycache__/
-*.py[cod]
-build/
-build_next/
-build_next_lite/
-dist/
-dist_next/
-work/
+# Rust 构建与发布产物
+/target/
+release-bundle/
+
+# 日志
 *.log
 logs/
-build_preview/
-dist_preview/
 
-# 云端识别引擎的本地设备标识（运行时生成）
-app/qwen.json
-app/wetype.json
-app/baidu.json
-app/doubao_api.json
-app/doubao_local.json
+# 云端/本地识别引擎的设备标识（运行时生成）
+qwen.json
+wetype.json
+baidu.json
+doubao_api.json
+doubao_local.json
 
 # 本机设置（运行时生成）
-app/config.json
+config.json
 
 # 热词替换规则（运行时生成）
-app/hotwords.txt
-
-# Rust 构建产物
-rust/target/
+hotwords.txt

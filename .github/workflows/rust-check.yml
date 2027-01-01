@@ -2,10 +2,9 @@ name: rust-check
 
 on:
   push:
-    branches: [rust-rewrite]
-    paths: ["rust/**", ".github/workflows/rust-check.yml"]
+    branches: [master, rust-rewrite]
+    tags: ["v*"]
   pull_request:
-    paths: ["rust/**", ".github/workflows/rust-check.yml"]
   workflow_dispatch:
 
 jobs:
@@ -14,9 +13,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -24,18 +20,14 @@ jobs:
       - run: cargo build --workspace --release
       - name: Stage Windows release bundle
         if: runner.os == 'Windows'
-        working-directory: .
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path release-bundle/dll | Out-Null
-          Copy-Item rust/target/release/doubao-voice.exe release-bundle/
-          Copy-Item app/opus.dll release-bundle/
-          Copy-Item app/dll/audioeffect-mt.dll release-bundle/dll/
-          Copy-Item app/dll/sscronet.dll release-bundle/dll/
+          New-Item -ItemType Directory -Force -Path release-bundle | Out-Null
+          Copy-Item target/release/DouNaiTypeless.exe release-bundle/
       - name: Upload Windows binary artifact
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7
         with:
-          name: DoubaoVoice-rust-${{ github.sha }}
+          name: DouNaiTypeless-${{ github.sha }}
           path: release-bundle/
           if-no-files-found: error
