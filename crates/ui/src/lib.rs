@@ -312,97 +312,117 @@ impl SettingsApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut Ui<'_>) {
-        ui.card().w_fill().p(14).gap(10).children(|ui| {
-            ui.heading("语音输入方式");
-            ui.radio_group(&mut self.config.voice_mode)
-                .horizontal()
-                .children(|group| {
-                    group.item(VoiceMode::Hold, "长按说话");
-                    group.item(VoiceMode::HandsFree, "免按模式");
+        ui.column().w_fill().p(24).gap(24).children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.heading("语音输入");
+                ui.separator();
+                ui.form().children(|ui| {
+                    ui.field("识别引擎").children(|ui| {
+                        let engines: Vec<_> = AsrEngineKind::ALL
+                            .iter()
+                            .map(|&kind| (kind, kind.label()))
+                            .collect();
+                        ui.select(&mut self.config.asr_engine, &engines).w(280);
+                    });
+                    ui.field("输入方式").children(|ui| {
+                        ui.segmented(&mut self.config.voice_mode)
+                            .aria_label("输入方式")
+                            .children(|group| {
+                                group.item(VoiceMode::Hold, "长按说话");
+                                group.item(VoiceMode::HandsFree, "免按模式");
+                            });
+                    });
                 });
-            ui.row().w_fill().gap(10).children(|ui| {
-                ui.text("语音快捷键");
-                ui.text_input(&mut self.config.hotkey).placeholder("RALT");
-                ui.text("立即输入键");
-                ui.text_input(&mut self.config.commit_key)
-                    .placeholder("SPACE");
             });
-            ui.row().w_fill().gap(8).children(|ui| {
-                ui.text("快捷切换：").muted();
-                if ui.button("右 Alt (RALT)").clicked() {
-                    self.config.hotkey = "RALT".to_string();
-                }
-                if ui.button("左 Alt (LALT)").clicked() {
-                    self.config.hotkey = "LALT".to_string();
-                }
-            });
-            if is_bare_alt_hotkey(&self.config.hotkey) {
-                ui.switch(
-                    &mut self.config.allow_both_alt,
-                    "L/R ALT 支持（左右 Alt 均可触发）",
-                );
-            } else {
-                ui.text("提示：当语音快捷键为 LALT 或 RALT 时，可开启「L/R ALT 支持」。")
-                    .muted();
-            }
-            let ignored_count = self.config.ignored_apps.len();
-            ui.row().w_fill().gap(10).children(|ui| {
-                ui.text(format!("已忽略应用：{ignored_count} 个")).muted();
-                if ui.button("管理忽略应用…").clicked() {
-                    self.tab = UiTab::IgnoredApps;
-                }
-            });
-        });
 
-        ui.card().w_fill().p(14).gap(10).children(|ui| {
-            ui.heading("识别引擎");
-            ui.radio_group(&mut self.config.asr_engine)
-                .children(|group| {
-                    for &kind in AsrEngineKind::ALL {
-                        group.item(kind, kind.label());
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.heading("快捷键");
+                ui.separator();
+                ui.form().children(|ui| {
+                    ui.field("语音快捷键").children(|ui| {
+                        ui.text_input(&mut self.config.hotkey)
+                            .w(240)
+                            .placeholder("RALT")
+                            .tooltip("支持 Ctrl/Alt/Shift 组合键、F1–F12，以及左/右 Alt 单键");
+                    });
+                    ui.field("立即输入键").children(|ui| {
+                        ui.text_input(&mut self.config.commit_key)
+                            .w(160)
+                            .placeholder("SPACE")
+                            .tooltip("聆听或识别中按下此键，立即输入当前结果");
+                    });
+                    if is_bare_alt_hotkey(&self.config.hotkey) {
+                        ui.field("Alt 兼容").children(|ui| {
+                            ui.switch(&mut self.config.allow_both_alt, "左右 Alt 均可触发");
+                        });
                     }
                 });
-        });
-
-        ui.card().w_fill().p(14).gap(10).children(|ui| {
-            ui.heading("文字格式");
-            ui.radio_group(&mut self.config.punctuation_mode)
-                .horizontal()
-                .children(|group| {
-                    group.item(PunctuationMode::KeepAll, "保留全部");
-                    group.item(PunctuationMode::RemovePeriod, "句末去句号");
-                    group.item(PunctuationMode::RemoveTrailing, "句末去标点");
-                    group.item(PunctuationMode::SpaceReplace, "空格代替");
+                ui.row().gap(8).children(|ui| {
+                    if ui.button("设为右 Alt").link().small().clicked() {
+                        self.config.hotkey = "RALT".to_string();
+                    }
+                    if ui.button("设为左 Alt").link().small().clicked() {
+                        self.config.hotkey = "LALT".to_string();
+                    }
                 });
-            ui.radio_group(&mut self.config.paragraph_mode)
-                .horizontal()
-                .children(|group| {
-                    group.item(ParagraphMode::None, "不自动分段");
-                    group.item(ParagraphMode::Blank, "分段空行");
-                    group.item(ParagraphMode::Single, "分段不空行");
+            });
+
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.heading("文字格式");
+                ui.separator();
+                ui.form().children(|ui| {
+                    ui.field("标点展示").children(|ui| {
+                        ui.select(
+                            &mut self.config.punctuation_mode,
+                            &[
+                                (PunctuationMode::KeepAll, "保留所有标点"),
+                                (PunctuationMode::RemovePeriod, "句末不加句号"),
+                                (PunctuationMode::RemoveTrailing, "句末不加标点"),
+                                (PunctuationMode::SpaceReplace, "空格代替标点"),
+                            ],
+                        )
+                        .w(220);
+                    });
+                    ui.field("分段方式").children(|ui| {
+                        ui.select(
+                            &mut self.config.paragraph_mode,
+                            &[
+                                (ParagraphMode::None, "不自动分段"),
+                                (ParagraphMode::Blank, "分段后空行"),
+                                (ParagraphMode::Single, "分段不空行"),
+                            ],
+                        )
+                        .w(220);
+                    });
+                    ui.field("数字、英文").children(|ui| {
+                        ui.switch(&mut self.config.zh_space, "与中文之间加空格");
+                    });
                 });
-            ui.switch(&mut self.config.zh_space, "汉字与数字/英文间加空格");
-        });
+            });
 
-        ui.card().w_fill().p(14).gap(8).children(|ui| {
-            ui.heading("其他选项");
-            #[cfg(windows)]
-            ui.switch(&mut self.autostart, "开机自动启动");
-            ui.switch(&mut self.config.show_overlay, "显示识别浮窗");
-            ui.switch(&mut self.config.done_tip, "显示输入完成提示");
-            ui.switch(&mut self.config.media_mute, "录音时静音其他程序");
-            ui.switch(
-                &mut self.config.clipboard_backup,
-                "输入失败时自动复制到剪贴板",
-            );
-            ui.switch(&mut self.config.smart_text, "智能文字整理");
-            ui.switch(&mut self.config.float_visible, "显示悬浮按钮");
-        });
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.heading("智能整理");
+                ui.separator();
+                ui.switch(&mut self.config.smart_text, "语音输入后自动整理")
+                    .tooltip("识别结果将发送至豆包服务进行排版、纠错和润色");
+            });
 
-        ui.row().w_fill().gap(12).children(|ui| {
-            if ui.button("保存设置").primary().clicked() {
-                self.save();
-            }
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.heading("通用");
+                ui.separator();
+                ui.column().w_fill().gap(12).children(|ui| {
+                    #[cfg(windows)]
+                    ui.switch(&mut self.autostart, "开机自启");
+                    ui.switch(&mut self.config.show_overlay, "显示识别浮窗");
+                    ui.switch(&mut self.config.done_tip, "输入完成提示")
+                        .tooltip("浮窗关闭时，仅在出错时提示");
+                    ui.switch(&mut self.config.media_mute, "录音时静音其他程序")
+                        .tooltip("录音结束后自动恢复系统声音");
+                    ui.switch(&mut self.config.clipboard_backup, "输入失败时复制到剪贴板");
+                    ui.switch(&mut self.config.float_visible, "显示悬浮按钮");
+                });
+            });
+
             if !self.status.is_empty() {
                 ui.text(&self.status).muted();
             }
@@ -414,77 +434,83 @@ impl SettingsApp {
         let mut to_add: Option<String> = None;
         let mut to_remove: Option<String> = None;
         let mut refresh_apps = false;
-
-        ui.card().w_fill().p(14).gap(10).children(|ui| {
-            ui.heading("忽略的应用程序");
-            ui.text("当以下应用程序处于前台窗口时，快捷键不会触发语音输入，按键将直接交给目标程序（例如飞书自带的 Alt 语音输入）。")
-                .muted();
-            ui.row().w_fill().gap(8).children(|ui| {
-                ui.text_input(&mut self.ignored_app_input)
-                    .placeholder("输入进程名，如 Feishu.exe");
-                if ui.button("添加").primary().clicked() {
-                    add_input = true;
-                }
-            });
-            ui.row().w_fill().gap(8).children(|ui| {
-                ui.text("常用快捷添加：").muted();
-                if ui.button("飞书 (Feishu.exe)").clicked() {
-                    to_add = Some("Feishu.exe".to_string());
-                }
-                if ui.button("Lark (Lark.exe)").clicked() {
-                    to_add = Some("Lark.exe".to_string());
-                }
-            });
-            if !self.ignored_app_status.is_empty() {
-                ui.text(&self.ignored_app_status).muted();
-            }
-        });
-
         let ignored_snapshot = self.config.ignored_apps.clone();
-        ui.card().w_fill().p(14).gap(6).children(|ui| {
-            ui.heading(format!("已忽略列表（{} 个）", ignored_snapshot.len()));
-            if ignored_snapshot.is_empty() {
-                ui.text("暂无忽略的应用程序").muted();
-            } else {
-                for app_name in &ignored_snapshot {
-                    ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text(app_name);
-                        if ui.button("移除").clicked() {
-                            to_remove = Some(app_name.clone());
-                        }
-                    });
-                }
-            }
-        });
-
         let running_snapshot = self.running_apps.clone();
-        ui.card().w_fill().p(14).gap(8).children(|ui| {
-            ui.heading("从当前运行的应用快速选择");
-            ui.row().w_fill().gap(8).children(|ui| {
-                if ui.button("刷新运行中应用").clicked() {
-                    refresh_apps = true;
+
+        ui.column().w_fill().p(24).gap(24).children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.heading("忽略应用");
+                ui.separator();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text_input(&mut self.ignored_app_input)
+                        .w_fill()
+                        .placeholder("进程名，如 Feishu.exe")
+                        .tooltip("目标应用位于前台时，语音快捷键将直接交给该程序");
+                    if ui.button("添加").clicked() {
+                        add_input = true;
+                    }
+                });
+                ui.row().gap(8).children(|ui| {
+                    if ui.button("添加飞书").ghost().small().clicked() {
+                        to_add = Some("Feishu.exe".to_string());
+                    }
+                    if ui.button("添加 Lark").ghost().small().clicked() {
+                        to_add = Some("Lark.exe".to_string());
+                    }
+                });
+                if !self.ignored_app_status.is_empty() {
+                    ui.text(&self.ignored_app_status).muted();
                 }
-                ui.text(format!("检测到 {} 个应用", running_snapshot.len()))
-                    .muted();
             });
-            if running_snapshot.is_empty() {
-                ui.text("未检测到其他可见桌面窗口，可点击刷新或在上方手动输入进程名")
-                    .muted();
-            } else {
-                for entry in &running_snapshot {
-                    let ignored = is_app_ignored(&entry.process_name, &ignored_snapshot);
-                    ui.row().w_fill().gap(8).children(|ui| {
-                        if ignored {
-                            if ui.button("已忽略（点击取消）").clicked() {
-                                to_remove = Some(entry.process_name.clone());
+
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.heading(format!("已忽略 · {}", ignored_snapshot.len()));
+                ui.separator();
+                if ignored_snapshot.is_empty() {
+                    ui.text("暂无忽略应用").muted();
+                } else {
+                    for app_name in &ignored_snapshot {
+                        ui.row().w_fill().gap(8).children(|ui| {
+                            ui.text(app_name).w_fill().truncate();
+                            if ui.button("移除").ghost().small().clicked() {
+                                to_remove = Some(app_name.clone());
                             }
-                        } else if ui.button("+ 忽略").clicked() {
-                            to_add = Some(entry.process_name.clone());
-                        }
-                        ui.text(format!("{}  —  {}", entry.process_name, entry.window_title));
-                    });
+                        });
+                    }
                 }
-            }
+            });
+
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.heading(format!("运行中的应用 · {}", running_snapshot.len()));
+                    ui.spacer();
+                    if ui.button("刷新").ghost().small().clicked() {
+                        refresh_apps = true;
+                    }
+                });
+                ui.separator();
+                if running_snapshot.is_empty() {
+                    ui.text("暂无运行中的应用").muted();
+                } else {
+                    for entry in &running_snapshot {
+                        let ignored = is_app_ignored(&entry.process_name, &ignored_snapshot);
+                        ui.row().w_fill().gap(12).children(|ui| {
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.text(&entry.process_name).w_fill().truncate();
+                                ui.text(&entry.window_title).muted().w_fill().truncate();
+                            });
+                            let label = if ignored { "取消忽略" } else { "忽略" };
+                            if ui.button(label).ghost().small().clicked() {
+                                if ignored {
+                                    to_remove = Some(entry.process_name.clone());
+                                } else {
+                                    to_add = Some(entry.process_name.clone());
+                                }
+                            }
+                        });
+                    }
+                }
+            });
         });
 
         if add_input {
@@ -505,88 +531,125 @@ impl SettingsApp {
     }
 
     fn render_hotwords_tab(&mut self, ui: &mut Ui<'_>) {
-        ui.card().w_fill().p(14).gap(10).children(|ui| {
-            ui.heading("添加热词规则");
-            ui.text(format!("热词文件：{}", self.hotwords_path.display())).muted();
-            ui.row().w_fill().gap(8).children(|ui| {
-                ui.text_input(&mut self.hotword_src).placeholder("识别原文");
-                ui.text("->");
-                ui.text_input(&mut self.hotword_dst).placeholder("替换为");
-                if ui.button("添加规则").primary().clicked() {
-                    self.add_hotword_rule();
+        ui.column().w_fill().p(24).gap(24).children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.heading("热词替换");
+                    ui.spacer();
+                    let reload = ui.button("重新加载").ghost().small();
+                    let reload =
+                        reload.tooltip(format!("从 {} 重新加载", self.hotwords_path.display()));
+                    if reload.clicked() {
+                        self.hotwords = load_hotwords(&self.hotwords_path);
+                        self.hotword_status = format!("已重载 {} 条规则", self.hotwords.len());
+                    }
+                });
+                ui.separator();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text_input(&mut self.hotword_src)
+                        .w_fill()
+                        .placeholder("识别原文")
+                        .aria_label("识别原文");
+                    ui.text("→").muted();
+                    ui.text_input(&mut self.hotword_dst)
+                        .w_fill()
+                        .placeholder("替换为")
+                        .aria_label("替换为");
+                    if ui.button("添加").clicked() {
+                        self.add_hotword_rule();
+                    }
+                });
+                if !self.hotword_status.is_empty() {
+                    ui.text(&self.hotword_status).muted();
                 }
             });
-            if ui.button("重新加载列表").clicked() {
-                self.hotwords = load_hotwords(&self.hotwords_path);
-                self.hotword_status = format!("已重载 {} 条规则", self.hotwords.len());
-            }
-            if !self.hotword_status.is_empty() {
-                ui.text(&self.hotword_status).muted();
-            }
-        });
 
-        ui.card().w_fill().p(14).gap(6).children(|ui| {
-            ui.heading(format!("当前规则（{} 条）", self.hotwords.len()));
-            if self.hotwords.is_empty() {
-                ui.text("暂无热词规则").muted();
-            } else {
-                for rule in &self.hotwords {
-                    ui.text(format!("{}  ->  {}", rule.src, rule.dst));
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.heading(format!("当前规则 · {}", self.hotwords.len()));
+                ui.separator();
+                if self.hotwords.is_empty() {
+                    ui.text("暂无热词规则").muted();
+                } else {
+                    for rule in &self.hotwords {
+                        ui.text(format!("{}  →  {}", rule.src, rule.dst))
+                            .w_fill()
+                            .truncate();
+                    }
                 }
-            }
+            });
         });
     }
 
     fn render_engine_test_tab(&mut self, ui: &mut Ui<'_>) {
-        ui.card().w_fill().p(14).gap(10).children(|ui| {
-            ui.heading("多引擎 WAV 对比测试");
-            ui.text("选择 16kHz 单声道 16-bit PCM WAV 文件，并发对比全部引擎的耗时与识别结果。")
-                .muted();
-            ui.row().w_fill().gap(8).children(|ui| {
-                ui.text_input(&mut self.wav_path)
-                    .placeholder(r"例如: test.wav");
-                if ui.button("开始对比测试").primary().clicked() {
-                    let waker = ui.waker();
-                    self.start_engine_benchmark(Some(waker));
-                }
-            });
-            if !self.bench_status.is_empty() {
-                ui.text(&self.bench_status).muted();
-            }
-        });
-
-        let snapshot: Vec<EngineBenchRow> = self
+        let rows = self
             .bench_rows
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let running = rows.iter().any(|r| r.status.starts_with("测试中"));
+        let (best, worst) = fastest_and_slowest(&rows);
+        let mut start = false;
 
-        if !snapshot.is_empty() {
-            let (fastest, slowest) = fastest_and_slowest(&snapshot);
-            ui.card().w_fill().p(14).gap(8).children(|ui| {
-                ui.heading("测试结果");
-                if fastest.is_some() || slowest.is_some() {
-                    let f = fastest.map(|k| k.short_name()).unwrap_or("-");
-                    let s = slowest.map(|k| k.short_name()).unwrap_or("-");
-                    ui.text(format!("最快：{f}   最慢：{s}")).muted();
+        ui.column().w_fill().p(24).gap(24).children(|ui| {
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.heading("引擎测试");
+                    ui.spacer();
+                    if ui
+                        .button("测试全部引擎")
+                        .primary()
+                        .disabled(running)
+                        .clicked()
+                    {
+                        start = true;
+                    }
+                });
+                ui.separator();
+                ui.form().children(|ui| {
+                    ui.field("WAV 文件").children(|ui| {
+                        ui.text_input(&mut self.wav_path)
+                            .w_fill()
+                            .placeholder("16 kHz、单声道、16-bit WAV")
+                            .aria_label("WAV 文件路径");
+                    });
+                });
+                if !self.bench_status.is_empty() {
+                    ui.text(&self.bench_status).muted();
                 }
-                for row in &snapshot {
-                    let time_str = row
+            });
+
+            ui.column().w_fill().gap(10).children(|ui| {
+                ui.heading("测试结果");
+                ui.separator();
+                if rows.is_empty() {
+                    ui.text("尚无测试结果").muted();
+                }
+                for row in &rows {
+                    let mut time_str = row
                         .elapsed_ms
                         .map(|ms| format!("{ms} ms"))
                         .unwrap_or_else(|| "-".to_string());
-                    ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text(format!(
-                            "[{}] {} ({time_str})",
-                            row.status,
-                            row.kind.short_name()
-                        ));
-                    });
-                    if !row.text.is_empty() {
-                        ui.text(&row.text).muted();
+                    if Some(row.kind) == best {
+                        time_str.push_str(" · 最快");
+                    } else if Some(row.kind) == worst {
+                        time_str.push_str(" · 最慢");
                     }
+                    ui.row().w_fill().gap(12).children(|ui| {
+                        ui.text(row.kind.label());
+                        ui.spacer();
+                        ui.text(time_str).muted();
+                    });
+                    if row.text.is_empty() {
+                        ui.text(&row.status).muted();
+                    } else {
+                        ui.text(&row.text).w_fill();
+                    }
+                    ui.separator();
                 }
             });
+        });
+        if start {
+            self.start_engine_benchmark(Some(ui.waker()));
         }
     }
 }
@@ -594,28 +657,32 @@ impl SettingsApp {
 impl App for SettingsApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.apply_win_icon(ui);
-        ui.scroll().fill().children(|ui| {
-            ui.column().w_fill().p(20).gap(14).children(|ui| {
-                ui.heading(format!("{APP_DISPLAY_NAME} 设置 v{APP_RELEASE}"));
-                ui.text("基于 CPUI（纯 CPU 渲染，无 GPU 常驻开销）").muted();
-
-                ui.tabs(
-                    &mut self.tab,
-                    &[
-                        (UiTab::Settings, "设置"),
-                        (UiTab::IgnoredApps, "忽略应用"),
-                        (UiTab::Hotwords, "热词"),
-                        (UiTab::EngineTest, "引擎对比"),
-                    ],
-                )
-                .line();
-
-                match self.tab {
+        ui.row().fill().children(|ui| {
+            ui.column().w(152).h_fill().p(12).gap(4).children(|ui| {
+                ui.sidebar_item(&mut self.tab, UiTab::Settings, "设置");
+                ui.sidebar_item(&mut self.tab, UiTab::IgnoredApps, "忽略应用");
+                ui.sidebar_item(&mut self.tab, UiTab::Hotwords, "热词替换");
+                ui.sidebar_item(&mut self.tab, UiTab::EngineTest, "引擎测试");
+            });
+            ui.vertical_separator();
+            ui.column().w_fill().h_fill().children(|ui| {
+                ui.scroll().w_fill().h_fill().children(|ui| match self.tab {
                     UiTab::Settings => self.render_settings_tab(ui),
                     UiTab::IgnoredApps => self.render_ignored_apps_tab(ui),
                     UiTab::Hotwords => self.render_hotwords_tab(ui),
                     UiTab::EngineTest => self.render_engine_test_tab(ui),
-                }
+                });
+                ui.separator();
+                ui.row().w_fill().p(12).gap(8).children(|ui| {
+                    ui.spacer();
+                    if self.tab == UiTab::Settings && ui.button("保存设置").primary().clicked()
+                    {
+                        self.save();
+                    }
+                    if ui.button("关闭").clicked() {
+                        ui.close_window();
+                    }
+                });
             });
         });
     }
@@ -625,8 +692,8 @@ pub fn run_settings(config_path: PathBuf) -> Result<(), cpui::Error> {
     let cfg = Config::load(&config_path);
     let mut options = Options::new(format!("{APP_DISPLAY_NAME} 设置 v{APP_RELEASE}"))
         .app_id(APP_NAME)
-        .size(760, 680)
-        .min_size(560, 480)
+        .size(840, 680)
+        .min_size(680, 560)
         .centered()
         .locale(Locale::zh_cn());
     if let Some(icon) = app_window_icon() {
@@ -641,29 +708,31 @@ mod tests {
 
     #[test]
     fn renders_non_blank_frames_for_all_tabs() {
-        let mut target = cpui::Offscreen::new(760.0, 680.0, 1.0).unwrap();
-        let mut ctx = cpui::Context::new(cpui::Theme::light());
         let tmp = std::env::temp_dir().join(format!(
             "doubao_voice_ui_render_{}.json",
             std::process::id()
         ));
         let mut app = SettingsApp::new(Config::default(), tmp.clone());
 
-        for tab in [
-            UiTab::Settings,
-            UiTab::IgnoredApps,
-            UiTab::Hotwords,
-            UiTab::EngineTest,
-        ] {
-            app.tab = tab;
-            ctx.frame(&mut target, &mut app);
-            let snap = target.snapshot();
-            let bg = snap.pixels[0];
-            let non_bg = snap.pixels.iter().filter(|&&p| p != bg).count();
-            assert!(
-                non_bg > 5_000,
-                "tab {tab:?} rendered nearly blank ({non_bg} non-bg pixels)"
-            );
+        for (width, height) in [(840.0, 680.0), (680.0, 560.0)] {
+            let mut target = cpui::Offscreen::new(width, height, 1.0).unwrap();
+            let mut ctx = cpui::Context::new(cpui::Theme::light());
+            for tab in [
+                UiTab::Settings,
+                UiTab::IgnoredApps,
+                UiTab::Hotwords,
+                UiTab::EngineTest,
+            ] {
+                app.tab = tab;
+                ctx.frame(&mut target, &mut app);
+                let snap = target.snapshot();
+                let bg = snap.pixels[0];
+                let non_bg = snap.pixels.iter().filter(|&&p| p != bg).count();
+                assert!(
+                    non_bg > 5_000,
+                    "{width}x{height} tab {tab:?} rendered nearly blank ({non_bg} non-bg pixels)"
+                );
+            }
         }
 
         let _ = std::fs::remove_file(&tmp);
