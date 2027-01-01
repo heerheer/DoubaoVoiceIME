@@ -15,4 +15,5 @@ doubao-voice-update = { path = "../update" }
 cpui = "=0.4.3"
 
 [target.'cfg(windows)'.dependencies]
+doubao-voice-audio = { path = "../audio", features = ["capture"] }
 doubao-voice-win-platform = { path = "../win-platform" }

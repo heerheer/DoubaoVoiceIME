@@ -6,7 +6,7 @@ pub use overlay::{
 
 use cpui::{App, Locale, Options, Ui, Waker};
 use doubao_voice_asr::create_engine;
-use doubao_voice_audio::WavPcm16;
+use doubao_voice_audio::{PeakMeter, WavPcm16, FRAME_BYTES_40MS, SAMPLE_BYTES, SAMPLE_RATE};
 use doubao_voice_core::{
     add_hotword, is_app_ignored, is_bare_alt_hotkey, load_hotwords, normalize_app_display_name,
     normalize_app_match_key, AsrEngineKind, Config, HotwordRule, ParagraphMode, PunctuationMode,
@@ -16,9 +16,88 @@ use doubao_voice_update::{
     check_for_update, download_and_verify, launch_apply_script, ReleaseInfo, UpdateCheck,
 };
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+pub const ENGINE_TEST_MAX_RECORD_DURATION: Duration = Duration::from_secs(30);
+pub const ENGINE_TEST_MIN_RECORD_BYTES: usize = 8_000; // 250 ms @ 16 kHz mono 16-bit PCM
+
+const ENGINE_TEST_MAX_RECORD_BYTES: usize =
+    ENGINE_TEST_MAX_RECORD_DURATION.as_secs() as usize * SAMPLE_RATE as usize * SAMPLE_BYTES;
+
+/// Returns the duration in seconds for raw 16 kHz mono 16-bit PCM bytes.
+pub fn pcm_duration_secs(pcm_bytes: usize) -> f32 {
+    pcm_bytes as f32 / (SAMPLE_RATE as f32 * SAMPLE_BYTES as f32)
+}
+
+/// Validates a recorded PCM buffer for engine benchmarking and returns a summary label.
+pub fn validate_recorded_pcm(pcm_len: usize, auto_stopped: bool) -> Result<String, String> {
+    if pcm_len < ENGINE_TEST_MIN_RECORD_BYTES {
+        return Err("录音过短，请重试".to_string());
+    }
+    let secs = pcm_duration_secs(pcm_len);
+    let stop_note = if auto_stopped {
+        "（已达上限自动停止）"
+    } else {
+        ""
+    };
+    Ok(format!("已录制 {secs:.1}s（{pcm_len} 字节 PCM）{stop_note}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineTestRecordState {
+    Idle,
+    Recording {
+        started_at: Instant,
+        max_duration: Duration,
+    },
+    Error(String),
+}
+
+#[cfg(any(windows, test))]
+struct VecPcmSink {
+    buf: Mutex<Vec<u8>>,
+    bytes: Arc<AtomicUsize>,
+    max_bytes: usize,
+}
+
+#[cfg(any(windows, test))]
+impl VecPcmSink {
+    fn new(bytes: Arc<AtomicUsize>, max_bytes: usize) -> Self {
+        Self {
+            buf: Mutex::new(Vec::new()),
+            bytes,
+            max_bytes,
+        }
+    }
+
+    fn take_pcm(&self) -> Vec<u8> {
+        self.buf
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(any(windows, test))]
+impl doubao_voice_audio::AudioSink for VecPcmSink {
+    fn push(&self, pcm_bytes: &[u8]) {
+        if pcm_bytes.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.buf.lock() {
+            if g.len() >= self.max_bytes {
+                return;
+            }
+            let remaining = self.max_bytes - g.len();
+            let take = pcm_bytes.len().min(remaining);
+            g.extend_from_slice(&pcm_bytes[..take]);
+            self.bytes.store(g.len(), Ordering::Relaxed);
+        }
+    }
+}
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/icon.png");
 
@@ -134,6 +213,12 @@ pub struct SettingsApp {
     pub wav_path: String,
     pub bench_status: String,
     pub bench_rows: Arc<Mutex<Vec<EngineBenchRow>>>,
+    pub record_state: Arc<Mutex<EngineTestRecordState>>,
+    pub record_meter: Arc<PeakMeter>,
+    pub record_summary: String,
+    record_stop_tx: Option<mpsc::Sender<()>>,
+    record_pending_pcm: Arc<Mutex<Option<(Vec<u8>, bool)>>>,
+    record_bytes: Arc<AtomicUsize>,
     pub update_state: Arc<Mutex<UpdateUiState>>,
     pub update_auto_checked: bool,
     pub update_confirm_open: bool,
@@ -172,6 +257,12 @@ impl SettingsApp {
             wav_path: String::new(),
             bench_status: String::new(),
             bench_rows: Arc::new(Mutex::new(Vec::new())),
+            record_state: Arc::new(Mutex::new(EngineTestRecordState::Idle)),
+            record_meter: Arc::new(PeakMeter::new()),
+            record_summary: String::new(),
+            record_stop_tx: None,
+            record_pending_pcm: Arc::new(Mutex::new(None)),
+            record_bytes: Arc::new(AtomicUsize::new(0)),
             update_state: Arc::new(Mutex::new(UpdateUiState::Idle)),
             update_auto_checked: false,
             update_confirm_open: false,
@@ -282,19 +373,166 @@ impl SettingsApp {
         self.ignored_app_status = format!("已刷新运行中的应用（共 {} 个）", self.running_apps.len());
     }
 
-    pub fn start_engine_benchmark(&mut self, waker: Option<Waker>) {
-        let path = PathBuf::from(self.wav_path.trim());
-        if self.wav_path.trim().is_empty() {
-            self.bench_status = "请输入 WAV 文件路径".to_string();
+    fn is_bench_running(&self) -> bool {
+        self.bench_rows
+            .lock()
+            .map(|rows| rows.iter().any(|r| r.status.starts_with("测试中")))
+            .unwrap_or(false)
+    }
+
+    pub fn is_engine_test_recording(&self) -> bool {
+        self.record_state
+            .lock()
+            .map(|s| matches!(*s, EngineTestRecordState::Recording { .. }))
+            .unwrap_or(false)
+    }
+
+    pub fn start_engine_test_recording(&mut self, waker: Option<Waker>) {
+        if self.is_engine_test_recording() || self.is_bench_running() {
             return;
         }
-        let wav = match WavPcm16::from_file(&path) {
-            Ok(w) => Arc::new(w),
-            Err(err) => {
-                self.bench_status = format!("读取 WAV 失败: {err}");
-                return;
+        self.record_summary.clear();
+        self.record_meter.reset();
+        self.record_bytes.store(0, Ordering::Relaxed);
+        if let Ok(mut pending) = self.record_pending_pcm.lock() {
+            *pending = None;
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = waker;
+            let msg = "当前平台不支持直接麦克风录音，请使用 WAV 文件测试".to_string();
+            if let Ok(mut s) = self.record_state.lock() {
+                *s = EngineTestRecordState::Error(msg.clone());
             }
-        };
+            self.bench_status = msg;
+        }
+
+        #[cfg(windows)]
+        {
+            use doubao_voice_audio::MicCapture;
+
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            self.record_stop_tx = Some(stop_tx);
+            if let Ok(mut s) = self.record_state.lock() {
+                *s = EngineTestRecordState::Recording {
+                    started_at: Instant::now(),
+                    max_duration: ENGINE_TEST_MAX_RECORD_DURATION,
+                };
+            }
+            self.bench_status.clear();
+
+            let state_ref = Arc::clone(&self.record_state);
+            let meter_ref = Arc::clone(&self.record_meter);
+            let pending_ref = Arc::clone(&self.record_pending_pcm);
+            let bytes_ref = Arc::clone(&self.record_bytes);
+
+            thread::spawn(move || {
+                let mic = match MicCapture::open(None, Arc::clone(&meter_ref)) {
+                    Ok(mic) => mic,
+                    Err(err) => {
+                        if let Ok(mut s) = state_ref.lock() {
+                            *s = EngineTestRecordState::Error(format!("打开麦克风失败: {err}"));
+                        }
+                        if let Some(w) = &waker {
+                            w.wake();
+                        }
+                        return;
+                    }
+                };
+
+                let started_at = Instant::now();
+                if let Ok(mut s) = state_ref.lock() {
+                    *s = EngineTestRecordState::Recording {
+                        started_at,
+                        max_duration: ENGINE_TEST_MAX_RECORD_DURATION,
+                    };
+                }
+                let sink = Arc::new(VecPcmSink::new(bytes_ref, ENGINE_TEST_MAX_RECORD_BYTES));
+                mic.attach(sink.clone());
+                if let Some(w) = &waker {
+                    w.wake();
+                }
+
+                let auto_stopped = loop {
+                    let elapsed = started_at.elapsed();
+                    if elapsed >= ENGINE_TEST_MAX_RECORD_DURATION {
+                        break true;
+                    }
+                    let wait = ENGINE_TEST_MAX_RECORD_DURATION
+                        .saturating_sub(elapsed)
+                        .min(Duration::from_millis(100));
+                    match stop_rx.recv_timeout(wait) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break false,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(w) = &waker {
+                                w.wake();
+                            }
+                        }
+                    }
+                };
+
+                mic.detach();
+                drop(mic);
+                meter_ref.reset();
+
+                let pcm = sink.take_pcm();
+                if let Ok(mut pending) = pending_ref.lock() {
+                    *pending = Some((pcm, auto_stopped));
+                }
+                if let Ok(mut s) = state_ref.lock() {
+                    *s = EngineTestRecordState::Idle;
+                }
+                if let Some(w) = &waker {
+                    w.wake();
+                }
+            });
+        }
+    }
+
+    pub fn stop_engine_test_recording(&mut self) {
+        if let Some(tx) = self.record_stop_tx.take() {
+            let _ = tx.send(());
+            self.bench_status = "正在停止录音…".to_string();
+        }
+    }
+
+    fn handle_recorded_pcm(&mut self, pcm: Vec<u8>, auto_stopped: bool, waker: Option<Waker>) {
+        match validate_recorded_pcm(pcm.len(), auto_stopped) {
+            Ok(summary) => {
+                self.record_summary = summary;
+                self.start_engine_benchmark_pcm(Arc::new(pcm), waker);
+            }
+            Err(msg) => {
+                self.record_summary = format!(
+                    "录音过短（{:.1}s，{} 字节）",
+                    pcm_duration_secs(pcm.len()),
+                    pcm.len()
+                );
+                self.bench_status = msg;
+            }
+        }
+    }
+
+    fn poll_recorded_pcm(&mut self, waker: Option<Waker>) {
+        let taken = self
+            .record_pending_pcm
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((pcm, auto_stopped)) = taken {
+            self.record_stop_tx = None;
+            self.handle_recorded_pcm(pcm, auto_stopped, waker);
+        } else if !self.is_engine_test_recording() {
+            self.record_stop_tx = None;
+        }
+    }
+
+    pub fn start_engine_benchmark_pcm(&mut self, pcm_bytes: Arc<Vec<u8>>, waker: Option<Waker>) {
+        if pcm_bytes.is_empty() {
+            self.bench_status = "音频数据为空，请重试".to_string();
+            return;
+        }
 
         let initial_rows: Vec<EngineBenchRow> = AsrEngineKind::ALL
             .iter()
@@ -309,21 +547,22 @@ impl SettingsApp {
             *guard = initial_rows;
         }
         self.bench_status = format!(
-            "正在并发测试 {} 个引擎（{} 字节 PCM）",
+            "正在并发测试 {} 个引擎（{:.1}s / {} 字节 PCM）",
             AsrEngineKind::ALL.len(),
-            wav.pcm_bytes().len()
+            pcm_duration_secs(pcm_bytes.len()),
+            pcm_bytes.len()
         );
 
         for (idx, &kind) in AsrEngineKind::ALL.iter().enumerate() {
             let rows_ref = Arc::clone(&self.bench_rows);
-            let wav_ref = Arc::clone(&wav);
+            let pcm_ref = Arc::clone(&pcm_bytes);
             let waker = waker.clone();
             thread::spawn(move || {
                 let start = Instant::now();
                 let outcome = (|| -> Result<String, String> {
                     let engine = create_engine(kind).map_err(|e| e.to_string())?;
                     let mut session = engine.start_session().map_err(|e| e.to_string())?;
-                    for frame in wav_ref.frames_40ms() {
+                    for frame in pcm_ref.chunks(FRAME_BYTES_40MS) {
                         session.push_pcm(frame).map_err(|e| e.to_string())?;
                     }
                     session.finish().map_err(|e| e.to_string())
@@ -351,6 +590,27 @@ impl SettingsApp {
                 }
             });
         }
+    }
+
+    pub fn start_engine_benchmark(&mut self, waker: Option<Waker>) {
+        if self.is_engine_test_recording() {
+            return;
+        }
+        let path = PathBuf::from(self.wav_path.trim());
+        if self.wav_path.trim().is_empty() {
+            self.bench_status = "请输入 WAV 文件路径".to_string();
+            return;
+        }
+        let wav = match WavPcm16::from_file(&path) {
+            Ok(w) => w,
+            Err(err) => {
+                self.bench_status = format!("读取 WAV 失败: {err}");
+                return;
+            }
+        };
+        let pcm = wav.pcm_bytes().to_vec();
+        self.record_summary.clear();
+        self.start_engine_benchmark_pcm(Arc::new(pcm), waker);
     }
 
     pub fn start_update_check(&mut self, waker: Option<Waker>, silent: bool) {
@@ -740,24 +1000,72 @@ impl SettingsApp {
             .map(|g| g.clone())
             .unwrap_or_default();
         let running = rows.iter().any(|r| r.status.starts_with("测试中"));
+        let rec_state = self
+            .record_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or(EngineTestRecordState::Idle);
+        let recording = matches!(rec_state, EngineTestRecordState::Recording { .. });
         let (best, worst) = fastest_and_slowest(&rows);
-        let mut start = false;
+        let mut start_wav = false;
+        let mut toggle_record = false;
 
         ui.column().w_fill().p(24).gap(24).children(|ui| {
             ui.column().w_fill().gap(10).children(|ui| {
                 ui.row().w_fill().gap(8).children(|ui| {
                     ui.heading("引擎测试");
                     ui.spacer();
+                    let rec_label = if recording {
+                        "停止并测试"
+                    } else {
+                        "开始录音测试"
+                    };
                     if ui
-                        .button("测试全部引擎")
+                        .button(rec_label)
                         .primary()
-                        .disabled(running)
+                        .disabled(running && !recording)
                         .clicked()
                     {
-                        start = true;
+                        toggle_record = true;
+                    }
+                    if ui
+                        .button("测试全部引擎")
+                        .disabled(running || recording)
+                        .clicked()
+                    {
+                        start_wav = true;
                     }
                 });
                 ui.separator();
+                match &rec_state {
+                    EngineTestRecordState::Recording {
+                        started_at,
+                        max_duration,
+                    } => {
+                        let elapsed = started_at.elapsed().min(*max_duration);
+                        let bytes = self.record_bytes.load(Ordering::Relaxed);
+                        let level = self.record_meter.get();
+                        ui.column().w_fill().gap(6).children(|ui| {
+                            ui.row().w_fill().gap(8).children(|ui| {
+                                ui.text(format!(
+                                    "正在录音 {:.1}s / {:.0}s…",
+                                    elapsed.as_secs_f32(),
+                                    max_duration.as_secs_f32()
+                                ));
+                                ui.spacer();
+                                ui.text(format!("{bytes} 字节 PCM")).muted();
+                            });
+                            ui.progress(Some(level as f64));
+                        });
+                    }
+                    EngineTestRecordState::Error(err) => {
+                        ui.alert(err);
+                    }
+                    EngineTestRecordState::Idle => {}
+                }
+                if !recording && !self.record_summary.is_empty() {
+                    ui.text(&self.record_summary).muted();
+                }
                 ui.form().children(|ui| {
                     ui.field("WAV 文件").children(|ui| {
                         ui.text_input(&mut self.wav_path)
@@ -801,7 +1109,14 @@ impl SettingsApp {
                 }
             });
         });
-        if start {
+        if toggle_record {
+            if recording {
+                self.stop_engine_test_recording();
+            } else {
+                self.start_engine_test_recording(Some(ui.waker()));
+            }
+        }
+        if start_wav {
             self.start_engine_benchmark(Some(ui.waker()));
         }
     }
@@ -961,9 +1276,18 @@ impl SettingsApp {
     }
 }
 
+impl Drop for SettingsApp {
+    fn drop(&mut self) {
+        if let Some(tx) = self.record_stop_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
 impl App for SettingsApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.apply_win_icon(ui);
+        self.poll_recorded_pcm(Some(ui.waker()));
         ui.row().fill().children(|ui| {
             ui.column().w(152).h_fill().p(12).gap(4).children(|ui| {
                 ui.sidebar_item(&mut self.tab, UiTab::Settings, "设置");
@@ -1173,5 +1497,87 @@ mod tests {
     fn loads_embedded_256px_window_icon() {
         let bmp = app_window_icon().expect("embedded icon.png should decode");
         assert_eq!(bmp.size(), (256, 256));
+    }
+
+    #[test]
+    fn validates_recorded_pcm_duration_and_handles_short_audio() {
+        assert!((pcm_duration_secs(32_000) - 1.0).abs() < f32::EPSILON);
+        assert_eq!(
+            validate_recorded_pcm(0, false).unwrap_err(),
+            "录音过短，请重试"
+        );
+        assert_eq!(
+            validate_recorded_pcm(ENGINE_TEST_MIN_RECORD_BYTES - 1, false).unwrap_err(),
+            "录音过短，请重试"
+        );
+        let ok = validate_recorded_pcm(64_000, false).unwrap();
+        assert_eq!(ok, "已录制 2.0s（64000 字节 PCM）");
+        let auto = validate_recorded_pcm(960_000, true).unwrap();
+        assert_eq!(auto, "已录制 30.0s（960000 字节 PCM）（已达上限自动停止）");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "doubao_voice_ui_short_rec_{}.json",
+            std::process::id()
+        ));
+        let mut app = SettingsApp::new(Config::default(), tmp.clone());
+        app.handle_recorded_pcm(vec![0u8; 64], false, None);
+        assert_eq!(app.bench_status, "录音过短，请重试");
+        assert!(app.record_summary.contains("录音过短"));
+        assert!(app.bench_rows.lock().unwrap().is_empty());
+
+        app.start_engine_benchmark_pcm(Arc::new(Vec::new()), None);
+        assert_eq!(app.bench_status, "音频数据为空，请重试");
+        assert!(app.bench_rows.lock().unwrap().is_empty());
+
+        app.start_engine_benchmark(None);
+        assert_eq!(app.bench_status, "请输入 WAV 文件路径");
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn pcm_sink_caps_buffer_at_max_bytes() {
+        use doubao_voice_audio::AudioSink;
+        let bytes = Arc::new(AtomicUsize::new(0));
+        let sink = VecPcmSink::new(Arc::clone(&bytes), 10);
+        sink.push(&[1, 2, 3, 4]);
+        sink.push(&[5, 6, 7, 8, 9, 10, 11, 12]);
+        sink.push(&[13, 14]);
+        assert_eq!(bytes.load(Ordering::Relaxed), 10);
+        assert_eq!(sink.take_pcm(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn renders_engine_test_recording_and_error_states() {
+        let tmp = std::env::temp_dir().join(format!(
+            "doubao_voice_ui_rec_states_{}.json",
+            std::process::id()
+        ));
+        let mut app = SettingsApp::new(Config::default(), tmp.clone());
+        app.tab = UiTab::EngineTest;
+
+        let mut target = cpui::Offscreen::new(840.0, 680.0, 1.0).unwrap();
+        let mut ctx = cpui::Context::new(cpui::Theme::light());
+
+        *app.record_state.lock().unwrap() = EngineTestRecordState::Recording {
+            started_at: Instant::now(),
+            max_duration: ENGINE_TEST_MAX_RECORD_DURATION,
+        };
+        app.record_bytes.store(32_000, Ordering::Relaxed);
+        app.record_meter.set(0.45);
+        ctx.frame(&mut target, &mut app);
+        let snap = target.snapshot();
+        let bg = snap.pixels[0];
+        let non_bg = snap.pixels.iter().filter(|&&p| p != bg).count();
+        assert!(non_bg > 5_000);
+
+        *app.record_state.lock().unwrap() =
+            EngineTestRecordState::Error("打开麦克风失败: no audio input device available".into());
+        ctx.frame(&mut target, &mut app);
+        let snap = target.snapshot();
+        let bg = snap.pixels[0];
+        let non_bg = snap.pixels.iter().filter(|&&p| p != bg).count();
+        assert!(non_bg > 5_000);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }
