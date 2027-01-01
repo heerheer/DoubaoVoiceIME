@@ -52,3 +52,158 @@ jobs:
           generate_release_notes: true
           draft: false
           prerelease: false
+
+  notify-feishu:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+      FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+      ACTOR: ${{ github.actor }}
+    steps:
+      - name: Send Feishu release notification
+        shell: python3 {0}
+        run: |
+          import base64
+          import hashlib
+          import hmac
+          import json
+          import os
+          import sys
+          import time
+          import urllib.error
+          import urllib.request
+
+          webhook_url = os.environ.get("FEISHU_WEBHOOK_URL", "").strip()
+          if not webhook_url:
+              print("::warning::FEISHU_WEBHOOK_URL is not configured; skipping Feishu notification.")
+              sys.exit(0)
+
+          webhook_secret = os.environ.get("FEISHU_WEBHOOK_SECRET", "").strip()
+          github_token = os.environ.get("GITHUB_TOKEN", "").strip()
+          repo = os.environ["REPO"]
+          tag = os.environ["TAG"]
+          actor = os.environ["ACTOR"]
+
+          release_url = f"https://github.com/{repo}/releases/tag/{tag}"
+          download_url = f"https://github.com/{repo}/releases/download/{tag}/DouNaiTypeless.exe"
+          notes = ""
+          sha256 = ""
+
+          try:
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "DouNaiTypeless-Release-CI",
+                      **({"Authorization": f"Bearer {github_token}"} if github_token else {}),
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  rel = json.loads(resp.read().decode("utf-8"))
+              release_url = rel.get("html_url") or release_url
+              notes = (rel.get("body") or "").strip()
+              for asset in rel.get("assets") or []:
+                  if asset.get("name") == "DouNaiTypeless.exe":
+                      download_url = asset.get("browser_download_url") or download_url
+                      digest = asset.get("digest") or ""
+                      if digest.startswith("sha256:"):
+                          sha256 = digest[len("sha256:"):]
+          except Exception as exc:
+              print(f"::warning::Failed to fetch release metadata: {exc}")
+
+          if len(notes) > 1500:
+              notes = notes[:1500].rstrip() + "\n..."
+
+          fields_md = [
+              f"**版本**：`{tag}`",
+              f"**仓库**：`{repo}`",
+              f"**发布者**：`{actor}`",
+          ]
+          if sha256:
+              fields_md.append(f"**SHA256**：`{sha256[:16]}...`")
+
+          elements = [
+              {
+                  "tag": "div",
+                  "text": {
+                      "tag": "lark_md",
+                      "content": "\n".join(fields_md),
+                  },
+              }
+          ]
+          if notes:
+              elements.append({"tag": "hr"})
+              elements.append({
+                  "tag": "div",
+                  "text": {
+                      "tag": "lark_md",
+                      "content": f"**更新说明**\n{notes}",
+                  },
+              })
+          elements.append({
+              "tag": "action",
+              "actions": [
+                  {
+                      "tag": "button",
+                      "text": {"tag": "plain_text", "content": "查看 Release"},
+                      "type": "primary",
+                      "url": release_url,
+                  },
+                  {
+                      "tag": "button",
+                      "text": {"tag": "plain_text", "content": "下载 EXE"},
+                      "type": "default",
+                      "url": download_url,
+                  },
+              ],
+          })
+
+          payload = {
+              "msg_type": "interactive",
+              "card": {
+                  "config": {"wide_screen_mode": True},
+                  "header": {
+                      "template": "blue",
+                      "title": {
+                          "tag": "plain_text",
+                          "content": f"🚀 DouNaiTypeless {tag} 已发布",
+                      },
+                  },
+                  "elements": elements,
+              },
+          }
+
+          if webhook_secret:
+              timestamp = str(int(time.time()))
+              string_to_sign = f"{timestamp}\n{webhook_secret}".encode("utf-8")
+              sign = base64.b64encode(
+                  hmac.new(string_to_sign, digestmod=hashlib.sha256).digest()
+              ).decode("utf-8")
+              payload["timestamp"] = timestamp
+              payload["sign"] = sign
+
+          data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+          req = urllib.request.Request(
+              webhook_url,
+              data=data,
+              headers={"Content-Type": "application/json; charset=utf-8"},
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  body = resp.read().decode("utf-8")
+          except urllib.error.HTTPError as exc:
+              err_body = exc.read().decode("utf-8", errors="replace")
+              raise SystemExit(f"Feishu webhook HTTP {exc.code}: {err_body}")
+
+          print(f"Feishu response: {body}")
+          parsed = json.loads(body)
+          code = parsed.get("code", parsed.get("StatusCode", -1))
+          if code != 0:
+              raise SystemExit(f"Feishu webhook returned non-zero code: {body}")

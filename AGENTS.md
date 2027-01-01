@@ -37,3 +37,6 @@
   git push origin :refs/tags/vX.Y.Z
   ```
 - 客户端自动更新（`crates/update`）只识别 `heerheer/DoubaoVoiceIME` 的正式 Release（跳过 draft/prerelease），且资产名必须保持为 `DouNaiTypeless.exe`。
+- `release.yml` 中的 `notify-feishu` job 会在 Release 发布成功后向飞书自定义机器人发送消息卡片；需在 GitHub 仓库 Secrets 中配置：
+  - `FEISHU_WEBHOOK_URL`（必填，未配置时会输出 warning 并跳过）
+  - `FEISHU_WEBHOOK_SECRET`（可选，开启机器人「签名校验」时填写）
