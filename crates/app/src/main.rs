@@ -23,6 +23,12 @@ fn main() -> ExitCode {
     };
 
     if args.settings {
+        #[cfg(windows)]
+        if doubao_voice_win_platform::win32::focus_window_by_title(
+            &doubao_voice_ui::settings_window_title(),
+        ) {
+            return ExitCode::SUCCESS;
+        }
         return match doubao_voice_ui::run_settings(PathBuf::from("config.json")) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {

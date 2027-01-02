@@ -210,7 +210,7 @@ mod win {
     use doubao_voice_core::{
         append_log, Config, VoiceMode, APP_DISPLAY_NAME, APP_NAME, APP_RELEASE, DEFAULT_HOTKEY,
     };
-    use doubao_voice_ui::{run_overlay, OverlayController};
+    use doubao_voice_ui::{run_overlay, settings_window_title, OverlayController};
     use doubao_voice_win_platform::autostart;
     use doubao_voice_win_platform::hooks::{self, HookEvent};
     use doubao_voice_win_platform::media_mute::MediaMuter;
@@ -291,6 +291,9 @@ mod win {
     }
 
     fn spawn_settings_window() {
+        if win32::focus_window_by_title(&settings_window_title()) {
+            return;
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Err(err) = Command::new(exe).arg("--settings").spawn() {
                 eprintln!("warning: failed to spawn --settings window: {err}");
@@ -852,6 +855,11 @@ mod win {
             Ok(Some(g)) => g,
             Ok(None) => {
                 eprintln!("{APP_NAME} is already running.");
+                if !win32::focus_window_by_title(&settings_window_title())
+                    && !tray::notify_open_settings()
+                {
+                    spawn_settings_window();
+                }
                 return ExitCode::SUCCESS;
             }
             Err(err) => {

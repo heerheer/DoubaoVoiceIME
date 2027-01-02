@@ -1324,9 +1324,13 @@ impl App for SettingsApp {
     }
 }
 
+pub fn settings_window_title() -> String {
+    format!("{APP_DISPLAY_NAME} 设置 v{APP_RELEASE}")
+}
+
 pub fn run_settings(config_path: PathBuf) -> Result<(), cpui::Error> {
     let cfg = Config::load(&config_path);
-    let mut options = Options::new(format!("{APP_DISPLAY_NAME} 设置 v{APP_RELEASE}"))
+    let mut options = Options::new(settings_window_title())
         .app_id(APP_NAME)
         .size(840, 680)
         .min_size(680, 560)

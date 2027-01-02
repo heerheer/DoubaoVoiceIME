@@ -10,14 +10,17 @@ use windows_sys::Win32::UI::Shell::{
     NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, MF_SEPARATOR, MF_STRING, MSG,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_RBUTTONUP, WNDCLASSW,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+    TrackPopupMenu, TranslateMessage, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_APP, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
 };
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 1;
+pub const WM_OPEN_SETTINGS: u32 = WM_APP + 2;
+
+const TRAY_CLASS_NAME: &str = "DouNaiTypelessTray";
 
 const MENU_SETTINGS: usize = 1001;
 const MENU_RELOAD: usize = 1002;
@@ -155,6 +158,10 @@ unsafe extern "system" fn wnd_proc(
             }
             _ => 0,
         },
+        WM_OPEN_SETTINGS => {
+            emit(TrayAction::OpenSettings);
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
@@ -163,10 +170,28 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+/// Sends an open-settings request to an existing daemon's hidden tray window.
+/// Returns `true` if the tray window was found and the message was posted.
+pub fn notify_open_settings() -> bool {
+    let class_name = to_wide_null(TRAY_CLASS_NAME);
+    unsafe {
+        let hwnd = FindWindowW(class_name.as_ptr(), ptr::null());
+        if hwnd.is_null() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
+        PostMessageW(hwnd, WM_OPEN_SETTINGS, 0, 0) != 0
+    }
+}
+
 /// Runs a hidden Win32 tray message window and popup context menu on the current thread.
 pub fn run_tray_loop(tooltip: String, tx: Sender<TrayAction>) -> Result<(), String> {
     let _ = TRAY_TX.set(Mutex::new(tx));
-    let class_name = to_wide_null("DouNaiTypelessTray");
+    let class_name = to_wide_null(TRAY_CLASS_NAME);
     let window_title = to_wide_null("DouNaiTypelessTrayWindow");
 
     unsafe {
